@@ -84,21 +84,23 @@ static int tls_segment(const Elf64_Phdr *tls, const Elf64_Phdr *program, size_t 
     if (obj->tls_align || alignment > 2 * 1024 * 1024 || (alignment & (alignment - 1)) ||
         tls->p_vaddr % alignment || tls->p_memsz > 1024 * 1024 || tls->p_filesz > tls->p_memsz)
         return -ENOEXEC;
-    for (size_t i = 0; i < count; i++) {
+    // A .tbss-only segment needs no bytes from any PT_LOAD.
+    bool mapped = !tls->p_filesz;
+    for (size_t i = 0; !mapped && i < count; i++) {
         const Elf64_Phdr *load = &program[i];
         if (load->p_type != PT_LOAD || !(load->p_flags & PF_R) || tls->p_vaddr < load->p_vaddr)
             continue;
         uint64_t offset = tls->p_vaddr - load->p_vaddr;
-        if (offset <= load->p_filesz && tls->p_filesz <= load->p_filesz - offset &&
-            load->p_offset + offset == tls->p_offset) {
-            obj->tls_addr = tls->p_vaddr;
-            obj->tls_files = tls->p_filesz;
-            obj->tls_size = tls->p_memsz;
-            obj->tls_align = alignment;
-            return 0;
-        }
+        mapped = offset <= load->p_filesz && tls->p_filesz <= load->p_filesz - offset &&
+            load->p_offset <= UINT64_MAX - offset && load->p_offset + offset == tls->p_offset;
     }
-    return -ENOEXEC;
+    if (!mapped)
+        return -ENOEXEC;
+    obj->tls_addr = tls->p_vaddr;
+    obj->tls_files = tls->p_filesz;
+    obj->tls_size = tls->p_memsz;
+    obj->tls_align = alignment;
+    return 0;
 }
 
 static int image_layout(const void *image, size_t size, const Elf64_Ehdr *elf,
@@ -159,7 +161,7 @@ static int image_layout(const void *image, size_t size, const Elf64_Ehdr *elf,
         return -ENOEXEC;
     if ((interpreter || library) && (!obj->abi || !obj->dynamic_size))
         return -ENOEXEC;
-    if (obj->abi > 3 || (obj->tls_align && (obj->abi < 2 || (!library && !interpreter))))
+    if (obj->abi > 3 || (obj->tls_align && (library || interpreter) && obj->abi < 2))
         return -ENOTSUP;
     if (!entry_valid || obj->first >= obj->last ||
         obj->last - obj->first > (library || interpreter ? DSO_SPAN : IMAGE_SPAN) ||
@@ -338,6 +340,33 @@ out:
     return error;
 }
 
+static int static_tls(struct guest *guest, const struct elf_object *image)
+{
+    uint64_t align = image->tls_align;
+    uint64_t span = (image->tls_size + align - 1) & ~(align - 1);
+    uint64_t length = span + align + 16;
+    uint64_t mapping = guest_alloc(guest, length, PROT_READ | PROT_WRITE);
+    if (!mapping)
+        return -ENOMEM;
+    uint64_t fs = (mapping + span + align - 1) & ~(align - 1);
+    int error = guest_write(guest, fs, &fs, sizeof(fs));
+
+    // x86-64 local-exec offsets are relative to the end of the TLS block.
+    unsigned char page[XJ_PAGE];
+    for (uint64_t offset = 0; !error && offset < image->tls_files;) {
+        size_t count = image->tls_files - offset;
+        if (count > sizeof(page))
+            count = sizeof(page);
+        error = guest_read(guest, page, image->tls_addr + offset, count);
+        if (!error)
+            error = guest_write(guest, fs - span + offset, page, count);
+        offset += count;
+    }
+    if (!error)
+        guest->cpu->fs.base = fs;
+    return error;
+}
+
 int guest_load(struct guest *guest, const void *image, size_t size,
                const char *name, char *const argv[], char *const env[])
 {
@@ -358,6 +387,8 @@ int guest_load(struct guest *guest, const void *image, size_t size,
             cpu->system->automap += DSO_SPAN;
         if (main.dynamic_size)
             error = rtld_prepare(guest, &main, name);
+        else if (main.tls_align)
+            error = static_tls(guest, &main);
     }
     if (!error)
         error = build_stack(guest, argv, env, &main);

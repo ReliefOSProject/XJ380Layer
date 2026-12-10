@@ -21,6 +21,11 @@ status=0
 test "$status" = 126
 printf '%s\n' 'Static ELF, entry vectors, high syscall bits, and malformed ELF passed'
 
+"$compiler" -nostdlib -static -no-pie -fno-stack-protector -Wl,-Ttext=0x200000 \
+    -o "$output/tests/static-tls.elf" "$src/static-tls.c"
+"$output/src/xj380" "$output/tests/static-tls.elf"
+printf '%s\n' 'Static local-exec TLS initialized data, BSS and alignment passed'
+
 "$compiler" -nostdlib -static -no-pie -Wl,-Ttext=0x200000 -o "$output/tests/volume.elf" "$src/volume.S"
 runners=
 for run in 1 2 3 4 5 6 7 8 9 10 11 12; do
