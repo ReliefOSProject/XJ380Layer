@@ -54,6 +54,8 @@ struct window {
     int width, height;
     unsigned flags;
     bool timed, menu_open;
+    bool keyboard_focus, input_focus, ime_position;
+    unsigned ime_flags;
     int menu_x, menu_y;
     unsigned menu_count;
     struct menu_item menu[MENU_LIMIT];
@@ -276,6 +278,7 @@ static int connect_display(struct guest *guest)
     gui->utf8 = XInternAtom(gui->display, "UTF8_STRING", False);
     gui->wm_name = XInternAtom(gui->display, "_NET_WM_NAME", False);
     gui->remove = XInternAtom(gui->display, "WM_DELETE_WINDOW", False);
+    XSetLocaleModifiers("");
     gui->input = XOpenIM(gui->display, NULL, NULL, NULL);
     guest->gui = gui;
     return 0;
@@ -333,6 +336,41 @@ static void title_window(struct gui *gui, struct window *window, const char *tit
     XStoreName(gui->display, window->object, title);
     XChangeProperty(gui->display, window->object, gui->wm_name, gui->utf8, 8,
                     PropModeReplace, (const unsigned char *)title, (int)strlen(title));
+}
+
+static void open_input(struct gui *gui, struct window *window)
+{
+    if (!gui->input)
+        return;
+    XIMStyles *styles = NULL;
+    if (!XGetIMValues(gui->input, XNQueryInputStyle, &styles, NULL) && styles) {
+        XIMStyle position = XIMPreeditPosition | XIMStatusNothing;
+        for (unsigned i = 0; i < styles->count_styles; i++) {
+            if (styles->supported_styles[i] != position)
+                continue;
+            XPoint spot = {0, 0};
+            XVaNestedList preedit = XVaCreateNestedList(0, XNSpotLocation, &spot, NULL);
+            if (preedit) {
+                window->input = XCreateIC(gui->input, XNInputStyle, position,
+                    XNClientWindow, window->object, XNFocusWindow, window->object,
+                    XNPreeditAttributes, preedit, NULL);
+                XFree(preedit);
+            }
+            window->ime_position = window->input != NULL;
+            break;
+        }
+        XFree(styles);
+    }
+    if (!window->input)
+        window->input = XCreateIC(gui->input, XNInputStyle, XIMPreeditNothing | XIMStatusNothing,
+            XNClientWindow, window->object, XNFocusWindow, window->object, NULL);
+    if (window->input) {
+        long events = 0;
+        XGetICValues(window->input, XNFilterEvents, &events, NULL);
+        XWindowAttributes attrs;
+        if (events && XGetWindowAttributes(gui->display, window->object, &attrs))
+            XSelectInput(gui->display, window->object, attrs.your_event_mask | events);
+    }
 }
 
 static int open_window(struct guest *guest, uint64_t out, uint64_t request)
@@ -398,10 +436,8 @@ static int open_window(struct guest *guest, uint64_t out, uint64_t request)
         size_hint.min_height = size_hint.max_height = args.height;
     }
     XSetWMNormalHints(display, window->object, &size_hint);
-    if (gui->input) {
-        window->input = XCreateIC(gui->input, XNInputStyle, XIMPreeditNothing | XIMStatusNothing,
-                                 XNClientWindow, window->object, XNFocusWindow, window->object, NULL);
-    }
+    window->ime_flags = 1;
+    open_input(gui, window);
     cairo_t *cr = cairo_create(window->pixels);
     cairo_set_source_rgb(cr, 1, 1, 1);
     cairo_paint(cr);
@@ -424,6 +460,61 @@ static void deliver(struct guest *guest, struct window *window, uint64_t type, u
 
 static struct control *find_control(struct window *, uint64_t id, bool native);
 static int64_t apply_paste(struct guest *, struct window *, struct control *, uint64_t id);
+
+static bool input_enabled(struct window *window)
+{
+    const struct control *control = window->focused ? find_control(window, window->focused, true) : NULL;
+    return window->input && window->ime_flags == 1 &&
+        (!control || !(control->edit_flags & TEXT_PASSWORD));
+}
+
+static void sync_input_focus(struct window *window)
+{
+    bool focus = window->keyboard_focus && input_enabled(window);
+    if (focus == window->input_focus)
+        return;
+    window->input_focus = focus;
+    if (focus) {
+        XSetICFocus(window->input);
+    } else {
+        char *preedit = Xutf8ResetIC(window->input);
+        if (preedit)
+            XFree(preedit);
+        XUnsetICFocus(window->input);
+    }
+}
+
+static int ime_context(struct guest *guest, uint64_t address)
+{
+    struct {
+        uint32_t size, version;
+        uint64_t handle, control;
+        uint32_t flags, reserved;
+        int32_t x, y;
+    } args;
+    int error = guest_read(guest, &args, address, sizeof(args));
+    if (error)
+        return error;
+    if (args.size < sizeof(args) || args.version != 1 || (args.flags & ~3U) || args.reserved)
+        return -EINVAL;
+    struct window *window = by_handle(guest->gui, args.handle);
+    if (!window || window->handle != args.handle)
+        return -ENOENT;
+    window->ime_flags = args.flags;
+    sync_input_focus(window);
+    if (window->ime_position && input_enabled(window)) {
+        XPoint spot = {
+            .x = (short)CLAMP(args.x, 0, window->width),
+            .y = (short)CLAMP(args.y, 0, window->height),
+        };
+        XVaNestedList preedit = XVaCreateNestedList(0, XNSpotLocation, &spot, NULL);
+        if (preedit) {
+            XSetICValues(window->input, XNPreeditAttributes, preedit, NULL);
+            XFree(preedit);
+        }
+    }
+    return 0;
+}
 
 static unsigned paste_formats(struct window *window, uint64_t control)
 {
@@ -659,9 +750,9 @@ static void deliver_paste(struct guest *guest, struct window *window)
 static void on_key(struct guest *guest, struct window *window, XKeyEvent *event)
 {
     KeySym key = NoSymbol;
-    char text[128];
+    char text[1024];
     int count;
-    if (window->input && event->type == KeyPress) {
+    if (input_enabled(window) && event->type == KeyPress) {
         Status status;
         count = Xutf8LookupString(window->input, event, text, sizeof(text), &key, &status);
         if (status == XBufferOverflow)
@@ -875,8 +966,6 @@ void gui_poll(struct guest *guest)
             }
             continue;
         }
-        if (XFilterEvent(&event, None))
-            continue;
         struct window *window = NULL;
         for (size_t i = 0; i < WINDOW_LIMIT; i++) {
             if (gui->windows[i] && gui->windows[i]->object == event.xany.window) {
@@ -886,15 +975,16 @@ void gui_poll(struct guest *guest)
         }
         if (!window)
             continue;
+        if (event.type == KeyPress || event.type == KeyRelease)
+            sync_input_focus(window);
+        if (((event.type != KeyPress && event.type != KeyRelease) || input_enabled(window)) &&
+            XFilterEvent(&event, None))
+            continue;
         switch (event.type) {
         case FocusIn:
         case FocusOut:
-            if (window->input) {
-                if (event.type == FocusIn)
-                    XSetICFocus(window->input);
-                else
-                    XUnsetICFocus(window->input);
-            }
+            window->keyboard_focus = event.type == FocusIn;
+            sync_input_focus(window);
             break;
         case Expose:
             if (!event.xexpose.count)
@@ -1544,6 +1634,8 @@ int64_t gui_call(struct guest *guest, uint64_t number, const uint64_t a[6])
     }
     case 7463:
         return image_to_buffer(guest, a);
+    case 7484:
+        return ime_context(guest, a[0]);
     case 7493:
         return clipboard_window_call(guest, a);
     case 7494:

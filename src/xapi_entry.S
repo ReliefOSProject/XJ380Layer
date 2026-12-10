@@ -99,6 +99,7 @@ export_call xapi_PutHorizontalScrollBar, 7468, 6
 export_call xapi_DeleteScrollBar,        7469, 2
 export_call xapi_SetScrollBarPosition,   7470, 3
 export_call xapi_SearchFile_freem,       7471, 2
+export_call xapi_ImeSetContext,          7484, 1
 export_call xapi_GetCurrentPermissions,  7497, 1
 export_call xapi_SpawnInherited,         7499, 2
 export_call xapi_QueryFileAccess,        7500, 2
