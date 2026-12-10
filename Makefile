@@ -11,7 +11,8 @@ blink := $(abspath $(BLINK_DIR))
 blink_archive := $(blink)/o//blink/blink.a
 HOSTCC ?= cc
 PKG_CONFIG ?= pkg-config
-gui_packages := x11 cairo pangocairo gdk-pixbuf-2.0 gio-2.0
+FLTK_CONFIG ?= fltk-config
+gui_packages := x11 cairo pangocairo gdk-pixbuf-2.0 gio-2.0 json-c
 
 PREFIX ?= /usr
 BINDIR ?= $(PREFIX)/bin
@@ -27,11 +28,14 @@ all: $(blink_archive) $(output)/scripts/basic/fixdep
 	+$(Q)$(MAKE) --no-print-directory -rR -C '$(output)' \
 	    -f '$(project)/support/kbuild.mk' -f '$(kbuild)/scripts/Makefile.build' \
 	    srctree='$(kbuild)' objtree=. VPATH='$(project)' obj=src CC='$(CC)' \
+	    CXX='$(CXX)' \
 	    KBUILD_CPPFLAGS='-D_GNU_SOURCE -I$(blink)' \
 	    KBUILD_CFLAGS='$(CFLAGS) -std=c11 -Wall -Wextra -Wformat=2 -pthread' \
 	    BLINK_ARCHIVE='$(blink_archive)' XJ_LDFLAGS='$(LDFLAGS)' \
         GUI_CFLAGS="$$( $(PKG_CONFIG) --cflags $(gui_packages) )" \
-        GUI_LIBS="$$( $(PKG_CONFIG) --libs $(gui_packages) )"
+        GUI_LIBS="$$( $(PKG_CONFIG) --libs $(gui_packages) )" \
+        XJ_CXXFLAGS='$(CFLAGS) $(CXXFLAGS) -std=c++17 -Wall -Wextra -Wformat=2' \
+        FLTK_CFLAGS="$$( $(FLTK_CONFIG) --cxxflags )" FLTK_LIBS="$$( $(FLTK_CONFIG) --ldflags )"
 
 fetch:
 	$(Q)sh '$(project)/support/fetch.sh' '$(project)' '$(output)'
@@ -53,6 +57,8 @@ $(output)/scripts/basic/fixdep: $(kbuild)/scripts/basic/fixdep.c
 
 install: all
 	$(Q)install -Dm755 '$(output)/src/xj380' '$(DESTDIR)$(BINDIR)/xj380'
+	$(Q)install -Dm755 '$(output)/src/xj380-gui' '$(DESTDIR)$(BINDIR)/xj380-gui'
+	$(Q)install -Dm644 '$(project)/support/xj380layer.desktop' '$(DESTDIR)$(DATADIR)/applications/xj380layer.desktop'
 	$(Q)install -Dm644 '$(project)/LICENSE' '$(DESTDIR)$(DATADIR)/licenses/xj380layer/LICENSE'
 	$(Q)install -Dm644 '$(blink)/LICENSE' '$(DESTDIR)$(DATADIR)/licenses/xj380layer/Blink'
 	$(Q)install -Dm644 '$(project)/bundle/NOTICE.md' '$(DESTDIR)$(DATADIR)/licenses/xj380layer/XJ380-bundle.md'

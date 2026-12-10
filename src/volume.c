@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "volume.h"
+#include "launch.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -112,8 +113,8 @@ static int seed_bundle(struct volume *volume)
         const unsigned char *start, *end;
         int mode;
     } assets[] = {
-        {"/apps/system/fmanager/fmanager.elf", bundle_files, bundle_files_end, S_IFREG | 0755},
-        {"/apps/system/shell/shell.elf", bundle_terminal, bundle_terminal_end, S_IFREG | 0755},
+        {XJ_FILE_MANAGER, bundle_files, bundle_files_end, S_IFREG | 0755},
+        {XJ_TERMINAL, bundle_terminal, bundle_terminal_end, S_IFREG | 0755},
         {"/system/resources/image/fm_bg.png", bundle_background, bundle_background_end, S_IFREG | 0644},
         {"/system/resources/icon/folder.png", bundle_folder_icon, bundle_folder_icon_end, S_IFREG | 0644},
         {"/system/resources/icon/terminal.png", bundle_terminal_icon, bundle_terminal_icon_end, S_IFREG | 0644},

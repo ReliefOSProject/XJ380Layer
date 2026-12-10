@@ -29,12 +29,12 @@ int file_image(const char *path, void **image, size_t *size)
     struct stat st;
     if (fstat(fd, &st) == -1)
         result = -errno;
-    else if (!S_ISREG(st.st_mode) || st.st_size == 0)
+    else if (!S_ISREG(st.st_mode))
         result = -ENOEXEC;
     else if (st.st_size > XJ_IMAGE_LIMIT)
         result = -EFBIG;
     else {
-        *image = malloc((size_t)st.st_size);
+        *image = malloc(st.st_size ? (size_t)st.st_size : 1);
         if (!*image)
             result = -ENOMEM;
     }

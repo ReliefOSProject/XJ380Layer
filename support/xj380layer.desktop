@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=XJ380Layer
+Comment=Run XJ380 applications
+Exec=xj380-gui
+Categories=System;Emulator;
+Terminal=false
