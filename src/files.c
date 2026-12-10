@@ -11,9 +11,11 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/select.h>
 #include <sys/stat.h>
 #include <sys/ioctl.h>
 #include <termios.h>
+#include <time.h>
 #include <unistd.h>
 
 struct file_state {
@@ -530,7 +532,8 @@ static int pipe_fds(struct guest *guest, uint64_t dest, int flags)
     return error;
 }
 
-int64_t guest_poll(struct guest *guest, struct pollfd guests[], size_t count, int timeout)
+static int wait_fds(struct guest *guest, struct pollfd guests[], size_t count,
+                    const struct timespec *timeout)
 {
     struct pollfd *hosts = calloc(count ? count : 1, sizeof(*hosts));
     if (!hosts)
@@ -550,7 +553,8 @@ int64_t guest_poll(struct guest *guest, struct pollfd guests[], size_t count, in
         ready += guests[i].revents != 0;
     }
 
-    int result = poll(hosts, count, ready ? 0 : timeout);
+    const struct timespec no_wait = {0};
+    int result = ppoll(hosts, count, ready ? &no_wait : timeout, NULL);
     if (result < 0) {
         result = -errno;
     } else {
@@ -571,11 +575,109 @@ static int64_t poll_fds(struct guest *guest, uint64_t address, uint64_t count, i
     int error = guest_read(guest, fds, address, bytes);
     if (error)
         return error;
-    int64_t result = guest_poll(guest, fds, count, timeout);
+    struct timespec duration = {timeout / 1000, (timeout % 1000) * 1000000L};
+    int result = wait_fds(guest, fds, count, timeout < 0 ? NULL : &duration);
     if (result < 0)
         return result;
     error = guest_write(guest, address, fds, bytes);
     return error ? error : result;
+}
+
+static int select_fds(struct guest *guest, const uint64_t args[6])
+{
+    int limit = (int)args[0];
+    if (limit < 0 || limit > FD_SETSIZE)
+        return -EINVAL;
+
+    const short requested[] = {POLLRDNORM | POLLRDBAND | POLLIN,
+                               POLLWRNORM | POLLWRBAND | POLLOUT, POLLPRI};
+    const short ready[] = {requested[0] | POLLHUP | POLLERR, requested[1] | POLLERR,
+                           requested[2]};
+    fd_set inputs[3] = {0}, outputs[3] = {0};
+    size_t words = ((size_t)limit + 63) / 64;
+    size_t bytes = words * sizeof(uint64_t);
+    for (size_t set = 0; set < 3; set++) {
+        if (!args[set + 1])
+            continue;
+        int error = guest_read(guest, &inputs[set], args[set + 1], bytes);
+        if (!error)
+            error = guest_check(guest, args[set + 1], bytes, PROT_WRITE);
+        if (error)
+            return error;
+    }
+
+    struct pollfd fds[FD_SETSIZE];
+    size_t count = 0;
+    for (int fd = 0; fd < limit; fd++) {
+        short events = 0;
+        for (size_t set = 0; set < 3; set++)
+            if (FD_ISSET(fd, &inputs[set]))
+                events |= requested[set];
+        if (events) {
+            if (!get_file(guest, fd))
+                return -EBADF;
+            fds[count++] = (struct pollfd){.fd = fd, .events = events};
+        }
+    }
+
+    struct timeval timeout;
+    struct timespec duration, start;
+    if (args[4]) {
+        int error = guest_read(guest, &timeout, args[4], sizeof(timeout));
+        if (!error)
+            error = guest_check(guest, args[4], sizeof(timeout), PROT_WRITE);
+        if (error)
+            return error;
+        if (timeout.tv_sec < 0 || timeout.tv_usec < 0 || timeout.tv_usec >= 1000000)
+            return -EINVAL;
+        duration = (struct timespec){timeout.tv_sec, timeout.tv_usec * 1000L};
+        if (clock_gettime(CLOCK_MONOTONIC, &start) < 0)
+            return -errno;
+    }
+
+    int result = wait_fds(guest, fds, count, args[4] ? &duration : NULL);
+    if (args[4] && (result >= 0 || result == -EINTR)) {
+        struct timespec end;
+        if (clock_gettime(CLOCK_MONOTONIC, &end) < 0)
+            return -errno;
+        timeout.tv_sec = duration.tv_sec - (end.tv_sec - start.tv_sec);
+        long nanos = duration.tv_nsec - (end.tv_nsec - start.tv_nsec);
+        if (nanos < 0) {
+            timeout.tv_sec--;
+            nanos += 1000000000;
+        } else if (nanos >= 1000000000) {
+            timeout.tv_sec++;
+            nanos -= 1000000000;
+        }
+        timeout.tv_usec = nanos / 1000;
+        if (!result || timeout.tv_sec < 0)
+            timeout = (struct timeval){0};
+        int error = guest_write(guest, args[4], &timeout, sizeof(timeout));
+        if (error)
+            return error;
+    }
+    if (result < 0)
+        return result;
+
+    int bits = 0;
+    for (size_t i = 0; i < count; i++) {
+        if (fds[i].revents & POLLNVAL)
+            return -EBADF;
+        for (size_t set = 0; set < 3; set++) {
+            if (FD_ISSET(fds[i].fd, &inputs[set]) && (fds[i].revents & ready[set])) {
+                FD_SET(fds[i].fd, &outputs[set]);
+                bits++;
+            }
+        }
+    }
+    for (size_t set = 0; set < 3; set++) {
+        if (args[set + 1]) {
+            int error = guest_write(guest, args[set + 1], &outputs[set], bytes);
+            if (error)
+                return error;
+        }
+    }
+    return bits;
 }
 
 struct directory_buffer {
@@ -764,6 +866,8 @@ int64_t file_call(struct guest *guest, uint64_t number, const uint64_t a[6])
     case 22:
     case 293:
         return pipe_fds(guest, a[0], number == 22 ? 0 : (int)a[1]);
+    case 23:
+        return select_fds(guest, a);
     case 32:
         return dup_fd(guest, fd, -1, 0, 0);
     case 33:

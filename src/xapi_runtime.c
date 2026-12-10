@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -9,6 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/select.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -388,6 +390,28 @@ int open(const char *path, int flags, ...)
 int close(int fd)
 {
     return checked(enter_syscall(3, fd, 0, 0, 0, 0, 0));
+}
+
+int pipe(int fds[2])
+{
+    return checked(enter_syscall(22, (uintptr_t)fds, 0, 0, 0, 0, 0));
+}
+
+int pipe2(int fds[2], int flags)
+{
+    return checked(enter_syscall(293, (uintptr_t)fds, flags, 0, 0, 0, 0));
+}
+
+int poll(struct pollfd *fds, nfds_t count, int timeout)
+{
+    return checked(enter_syscall(7, (uintptr_t)fds, count, timeout, 0, 0, 0));
+}
+
+int select(int limit, fd_set *readable, fd_set *writable, fd_set *urgent,
+           struct timeval *timeout)
+{
+    return checked(enter_syscall(23, limit, (uintptr_t)readable, (uintptr_t)writable,
+                                 (uintptr_t)urgent, (uintptr_t)timeout, 0));
 }
 
 ssize_t read(int fd, void *buffer, size_t size)

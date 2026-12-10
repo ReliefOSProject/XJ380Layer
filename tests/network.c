@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <stdint.h>
+#include <errno.h>
+#include <sys/select.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 
@@ -83,6 +85,34 @@ static int check_dns(int fd)
     return 0;
 }
 
+static int check_select(void)
+{
+    int pipe[2];
+    if (call(22, PTR(pipe), 0, 0, 0, 0, 0))
+        return 11;
+    fd_set readable = {0}, writable = {0};
+    struct timeval timeout = {0};
+    FD_SET(pipe[0], &readable);
+    FD_SET(pipe[1], &writable);
+    if (call(23, pipe[1] + 1, PTR(&readable), PTR(&writable), 0, PTR(&timeout), 0) != 1 ||
+        FD_ISSET(pipe[0], &readable) || !FD_ISSET(pipe[1], &writable))
+        return 12;
+    if (call(1, pipe[1], PTR("P"), 1, 0, 0, 0) != 1)
+        return 13;
+    FD_SET(pipe[0], &readable);
+    if (call(23, pipe[1] + 1, PTR(&readable), PTR(&writable), 0, PTR(&timeout), 0) != 2 ||
+        !FD_ISSET(pipe[0], &readable) || !FD_ISSET(pipe[1], &writable))
+        return 14;
+    if (call(3, pipe[1], 0, 0, 0, 0, 0) ||
+        call(23, pipe[1] + 1, 0, PTR(&writable), 0, PTR(&timeout), 0) != -EBADF)
+        return 15;
+    char byte;
+    if (call(0, pipe[0], PTR(&byte), 1, 0, 0, 0) != 1 || byte != 'P' ||
+        call(23, pipe[0] + 1, PTR(&readable), 0, 0, PTR(&timeout), 0) != 1)
+        return 16;
+    return 0;
+}
+
 void _start(int argc, char **argv)
 {
     const char *path = "/run/dns/resolve";
@@ -96,6 +126,8 @@ void _start(int argc, char **argv)
             status = check_tcp();
         if (!status)
             status = check_dns(fd);
+        if (!status)
+            status = check_select();
     }
     call(60, status, 0, 0, 0, 0, 0);
     __builtin_unreachable();

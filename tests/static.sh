@@ -59,4 +59,4 @@ printf '%s\n' 'Packed environment, reload rollback, launch overrides and inherit
     -o "$output/tests/network.elf" "$src/network.c"
 "$output/src/xj380" "$output/tests/network.elf"
 "$output/src/xj380" --offline "$output/tests/network.elf" offline
-printf '%s\n' 'TCP, UDP, socket flags, DNS and offline mode passed'
+printf '%s\n' 'TCP, UDP, socket flags, DNS, offline mode and pipe select passed'

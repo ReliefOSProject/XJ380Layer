@@ -8,7 +8,6 @@
 #define XJ_UNHANDLED INT64_MIN
 
 struct guest;
-struct pollfd;
 struct file_state;
 enum { XJ_FDS = 512 };
 
@@ -37,7 +36,6 @@ int fd_socket_add(struct guest *, int host, int flags);
 int fd_socket_host(struct guest *, int fd);
 int fd_close(struct guest *, int fd);
 int guest_path(struct guest *, int fd, uint64_t address, char out[XJ_PATH]);
-int64_t guest_poll(struct guest *, struct pollfd *, size_t, int);
 int64_t file_call(struct guest *, uint64_t, const uint64_t[6]);
 int64_t xapi_file_call(struct guest *, uint64_t, const uint64_t[6]);
 
