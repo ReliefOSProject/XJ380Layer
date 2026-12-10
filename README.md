@@ -1,27 +1,99 @@
 # XJ380Layer
 
-XJ380Layer is a userspace loader for native x86-64 XJ380 applications on Linux.
-The compatibility code is licensed under [Apache-2.0](LICENSE). It uses the
-[ISC-licensed Blink CPU emulator](https://github.com/jart/blink) with guest
-address translation and a separate XJ380 syscall dispatcher.
+XJ380Layer runs native x86-64 XJ380 ELF applications on ReliefOS and x86-64
+Linux. It uses the [ISC-licensed Blink emulator](https://github.com/jart/blink)
+for guest CPU execution, an independent XJ380 syscall implementation, and an
+XAPI runtime built for the guest ABI. The compatibility code is licensed under
+[Apache-2.0](LICENSE).
+
+## Install and run
+
+Select **Install XJ380Layer** in ReliefOS Installer, or install the package
+from a signed RPR repository that contains it. The Installer option is
+unchecked by default.
+
+```sh
+sudo pacman -S reliefos-xj380layer
+xj380 ./application.elf "an argument" ""
+xj380-gui
+```
+
+The FLTK launcher accepts an ELF path, guest working directory, arguments,
+and guest environment variables. Enter one argument or `NAME=VALUE` per line.
+Choose **Read from the guest volume** to browse volume paths. **Run** starts
+another job while existing jobs keep running. The launcher shows each job's
+output and exit status. The **File Manager** and **Terminal** buttons start
+the original XJ380 applications supplied in the package. See the
+[bundle notice](bundle/NOTICE.md) for their provenance and license terms.
+
+## Persistent volume
+
+Each host user has a SQLite-backed virtual filesystem at
+`${XDG_DATA_HOME:-$HOME/.local/share}/xj380layer/volume.sqlite3`. Programs
+running under the same user and data directory share the volume. Guest paths
+resolve inside it. Package removal leaves the volume in the user's data
+directory.
+
+```sh
+xj380 --import ./application.elf /user/application.elf
+xj380 --guest --cwd /user --env LANG=zh_CN.UTF-8 /user/application.elf "a value"
+xj380 --export /user/report.txt ./report.txt
+xj380 --guest /apps/system/fmanager/fmanager.elf
+xj380 --guest /apps/system/shell/shell.elf
+```
+
+Import copies a host file to a path whose parent directory already exists in
+the guest volume. Export creates a new host file. Guest environment defaults
+are read from `/system/system.env` and `/users/guest/user.env`. The second
+file overrides the first, and `--env` overrides the launch environment.
+Values are passed as data. Add `--offline` to disable guest network access,
+or `--host-clipboard` to opt into X11 clipboard text sharing.
+
+## Run a batch
+
+Pass a JSON array of up to 64 jobs to `xj380 --batch jobs.json`. Each job
+requires `program`. The optional fields are `args`, `env`, `cwd`, `guest`,
+`offline`, and `host_clipboard`. Jobs start concurrently, with stdin connected
+to `/dev/null`. The launcher reports each exit status and returns the first
+nonzero status in job order.
+
+```json
+[
+  {"program": "/user/application.elf", "guest": true, "args": ["input file", ""], "cwd": "/user"},
+  {"program": "./other.elf", "env": ["LANG=zh_CN.UTF-8"], "offline": true}
+]
+```
+
+## Compatibility
+
+- Native static ELF, PIE and dynamically linked ELF for the XJ380 interpreter
+  ABI. The built-in guest libraries provide XAPI and native runtime symbols.
+  Import extra native shared libraries under `/system/lib` when required.
+- File and directory operations, descriptor I/O, process creation and waiting,
+  guest threads and TLS, signals, clocks, TCP, UDP and DNS.
+- X11 windows, raster and SVG drawing, text and controls, native file dialogs,
+  XIM, clipboard, animations, notifications, and ALSA PCM playback.
+- The application set and individual XAPI families have different coverage.
+  XJ380 account elevation, protected screen capture, system administration,
+  and global XJ380 IME engines remain outside the current implementation.
+  XAPI features that rely on additional guest resources require those files
+  in the volume.
+
+Set `XJ380_TRACE=1` to log guest syscall numbers and return values. For a
+compatibility report, include the application revision, how it was launched,
+and the failing operation or syscall.
+
+## Build
+
+Use a Linux x86-64 host with C and C++17 compilers, GNU Make, pkg-config,
+curl, tar, and coreutils. Install development headers for FLTK, SQLite, X11,
+Cairo, Pango, GdkPixbuf, GLib/GIO, json-c, librsvg (2.52 or newer), and ALSA.
+The build uses the Linux 6.12 directory Kbuild rules and fixdep. The
+`check-gui` target also needs Xvfb, xauth, and xsel.
 
 ```sh
 make O=out fetch
-make O=out -j
-make O=out check
+make O=out -j4 check check-gui
 out/src/xj380 /path/to/application.elf "an argument"
+make O=out DESTDIR=/path/to/staging install
 ```
-
-The build needs a C compiler, GNU Make, curl, tar, and coreutils. Use
-`make O=out DESTDIR=/path/to/staging install` to stage the executable and
-licenses. The build uses Linux 6.12's directory Kbuild rules and fixdep.
-
-The current implementation loads fixed-address static ELF executables and
-supports standard input, output, and exit. `XJ380_TRACE=1` logs syscall
-numbers and results.
-
-Each Linux user has a persistent volume at
-`${XDG_DATA_HOME:-$HOME/.local/share}/xj380layer/volume.sqlite3`. Concurrent
-processes share the same volume. Guest paths resolve inside that database.
-The syscall dispatcher also provides private guest mappings, standard
-descriptors, directory enumeration and XAPI file operations.
