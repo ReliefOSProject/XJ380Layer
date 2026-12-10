@@ -162,7 +162,7 @@ int64_t system_call(struct guest *guest, uint64_t number, const uint64_t a[6])
     case 7381: case 7385: case 7386: case 7427:
         return console_output(guest, a[0], number == 7385);
     case 7382:
-        return console_input(guest, a[0], a[1], a[2] != 0);
+        return console_input(guest, a[0], a[1] ? a[1] : 1024, a[2] != 0);
     case 7383: {
         int fd = fd_host(guest, 0);
         if (fd < 0)
