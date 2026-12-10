@@ -20,7 +20,7 @@ int main(int argc, char **argv)
     int status = file_image(argv[1], &image, &size);
     char *const env[] = {"PATH=/apps:/system/bin", "HOME=/user", NULL};
     if (!status)
-        status = guest_execute(image, size, argv + 1, env);
+        status = guest_execute(image, size, argv + 1, env, &(struct run_options){0});
     free(image);
     if (status < 0) {
         fprintf(stderr, "xj380: %s: %s\n", argv[1], strerror(-status));

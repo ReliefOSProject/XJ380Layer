@@ -1,0 +1,669 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "volume.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <pwd.h>
+#include <sqlite3.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static int sql_error(int code)
+{
+    switch (code & 255) {
+    case SQLITE_OK:
+    case SQLITE_DONE:
+        return 0;
+    case SQLITE_BUSY:
+    case SQLITE_LOCKED:
+        return -EBUSY;
+    case SQLITE_FULL:
+        return -ENOSPC;
+    case SQLITE_TOOBIG:
+        return -EFBIG;
+    case SQLITE_NOMEM:
+        return -ENOMEM;
+    case SQLITE_READONLY:
+    case SQLITE_PERM:
+        return -EACCES;
+    default:
+        return -EIO;
+    }
+}
+
+static int exec_sql(struct volume *volume, const char *sql)
+{
+    return sql_error(sqlite3_exec(volume->db, sql, NULL, NULL, NULL));
+}
+
+static int prepare(struct volume *volume, sqlite3_stmt **stmt, const char *sql)
+{
+    return sql_error(sqlite3_prepare_v2(volume->db, sql, -1, stmt, NULL));
+}
+
+static void bind_path(sqlite3_stmt *stmt, int index, const char *path)
+{
+    sqlite3_bind_text(stmt, index, path, -1, SQLITE_STATIC);
+}
+
+static int finish(sqlite3_stmt *stmt)
+{
+    int error = sql_error(sqlite3_step(stmt));
+    sqlite3_finalize(stmt);
+    return error;
+}
+
+static int transaction_end(struct volume *volume, int result)
+{
+    int error = result;
+    if (!result)
+        error = exec_sql(volume, "COMMIT");
+    if (error)
+        exec_sql(volume, "ROLLBACK");
+    return error;
+}
+
+static int mkdir_host(const char *path)
+{
+    if (mkdir(path, 0700) == 0)
+        return 0;
+    if (errno != EEXIST)
+        return -errno;
+    struct stat st;
+    if (stat(path, &st) == -1)
+        return -errno;
+    return S_ISDIR(st.st_mode) ? 0 : -ENOTDIR;
+}
+
+static int data_directory(char **path)
+{
+    const char *data = getenv("XDG_DATA_HOME");
+    const char *home = getenv("HOME");
+    if (!home || *home != '/') {
+        struct passwd *user = getpwuid(getuid());
+        home = user ? user->pw_dir : NULL;
+    }
+
+    if (data && *data == '/') {
+        if (asprintf(path, "%s/xj380layer", data) < 0)
+            return -ENOMEM;
+    } else if (home && *home == '/') {
+        if (asprintf(path, "%s/.local/share/xj380layer", home) < 0)
+            return -ENOMEM;
+    } else {
+        return -ENOENT;
+    }
+
+    int error = 0;
+    for (char *p = *path + 1; !error && (p = strchr(p, '/')); p++) {
+        *p = 0;
+        error = mkdir_host(*path);
+        *p = '/';
+    }
+    if (!error)
+        error = mkdir_host(*path);
+    return error;
+}
+
+int volume_open(struct volume *volume)
+{
+    volume->db = NULL;
+    volume->lock = -1;
+    char *dir = NULL;
+    int error = data_directory(&dir);
+    if (error) {
+        free(dir);
+        return error;
+    }
+
+    int parent = open(dir, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW);
+    if (parent == -1) {
+        free(dir);
+        return -errno;
+    }
+    struct stat st;
+    if (fstat(parent, &st) == -1)
+        error = -errno;
+    else if (st.st_uid != getuid() || (st.st_mode & 0077))
+        error = -EACCES;
+
+    if (!error) {
+        volume->lock = openat(parent, ".lock", O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (volume->lock == -1)
+            error = -errno;
+    }
+    if (!error) {
+        int fd = openat(parent, "volume.sqlite3", O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
+        if (fd == -1)
+            error = -errno;
+        else
+            close(fd);
+    }
+    close(parent);
+
+    struct flock lock = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
+    bool exclusive = false;
+    if (!error) {
+        exclusive = fcntl(volume->lock, F_SETLK, &lock) == 0;
+        if (!exclusive) {
+            lock.l_type = F_RDLCK;
+            int rc;
+            do {
+                rc = fcntl(volume->lock, F_SETLKW, &lock);
+            } while (rc < 0 && errno == EINTR);
+            if (rc < 0)
+                error = -errno;
+        }
+    }
+
+    char *path = NULL;
+    if (!error && asprintf(&path, "%s/volume.sqlite3", dir) < 0)
+        error = -ENOMEM;
+    free(dir);
+    if (!error)
+        error = sql_error(sqlite3_open_v2(path, &volume->db, SQLITE_OPEN_READWRITE, NULL));
+    free(path);
+    if (!error)
+        error = sql_error(sqlite3_busy_timeout(volume->db, 8000));
+
+    if (!error && exclusive) {
+        error = exec_sql(volume,
+            "BEGIN IMMEDIATE;"
+            "CREATE TABLE IF NOT EXISTS nodes ("
+            " id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT UNIQUE, mode INTEGER NOT NULL,"
+            " mtime INTEGER NOT NULL DEFAULT (CAST(strftime('%s','now') AS INTEGER)), data BLOB NOT NULL DEFAULT X'');"
+            "CREATE TABLE IF NOT EXISTS clipboard (id INTEGER PRIMARY KEY, text BLOB NOT NULL);"
+            "INSERT OR IGNORE INTO nodes(path,mode) VALUES"
+            " ('/',16877),('/apps',16877),('/apps/system',16877),('/system',16877),"
+            " ('/system/lib',16877),('/system/resources',16877),('/tmp',16895),"
+            " ('/user',16832),('/users',16877),('/users/guest',16832),('/config',16877),"
+            " ('/mnt',16877),('/dev',16877),('/proc',16877);"
+            "DELETE FROM nodes WHERE path IS NULL;"
+            "COMMIT");
+        lock.l_type = F_RDLCK;
+        if (!error && fcntl(volume->lock, F_SETLK, &lock) == -1)
+            error = -errno;
+    }
+    if (error)
+        volume_close(volume);
+    return error;
+}
+
+void volume_close(struct volume *volume)
+{
+    sqlite3_close(volume->db);
+    if (volume->lock != -1)
+        close(volume->lock);
+    volume->db = NULL;
+    volume->lock = -1;
+}
+
+int volume_path(const char *cwd, const char *path, char out[XJ_PATH])
+{
+    if (!*path)
+        return -ENOENT;
+
+    size_t length = *path == '/' ? 1 : strlen(cwd);
+    if (length == 1)
+        out[0] = '/';
+    else
+        memcpy(out, cwd, length);
+
+    while (*path) {
+        path += strspn(path, "/");
+        size_t part = strcspn(path, "/");
+        if (!part)
+            break;
+        if (part == 2 && !memcmp(path, "..", 2)) {
+            while (length > 1 && out[length - 1] != '/')
+                length--;
+            if (length > 1)
+                length--;
+        } else if (part != 1 || *path != '.') {
+            if (part >= XJ_NAME || length + part + (length > 1) >= XJ_PATH)
+                return -ENAMETOOLONG;
+            if (length > 1)
+                out[length++] = '/';
+            memcpy(out + length, path, part);
+            length += part;
+        }
+        path += part;
+    }
+    out[length] = 0;
+    return 0;
+}
+
+static struct node read_node(sqlite3_stmt *stmt, int first)
+{
+    return (struct node){
+        .id = sqlite3_column_int64(stmt, first),
+        .size = sqlite3_column_int64(stmt, first + 1),
+        .time = sqlite3_column_int64(stmt, first + 2),
+        .mode = (unsigned)sqlite3_column_int(stmt, first + 3),
+    };
+}
+
+static int stat_row(sqlite3_stmt *stmt, struct node *node)
+{
+    int rc = sqlite3_step(stmt);
+    if (rc == SQLITE_ROW)
+        *node = read_node(stmt, 0);
+    sqlite3_finalize(stmt);
+    return rc == SQLITE_ROW ? 0 : (rc == SQLITE_DONE ? -ENOENT : sql_error(rc));
+}
+
+int volume_stat(struct volume *volume, const char *path, struct node *node)
+{
+    sqlite3_stmt *stmt;
+    int error = prepare(volume, &stmt, "SELECT id,length(data),mtime,mode FROM nodes WHERE path=?");
+    if (error)
+        return error;
+    bind_path(stmt, 1, path);
+    return stat_row(stmt, node);
+}
+
+int volume_fstat(struct volume *volume, int64_t id, struct node *node)
+{
+    sqlite3_stmt *stmt;
+    int error = prepare(volume, &stmt, "SELECT id,length(data),mtime,mode FROM nodes WHERE id=?");
+    if (error)
+        return error;
+    sqlite3_bind_int64(stmt, 1, id);
+    return stat_row(stmt, node);
+}
+
+int volume_fdpath(struct volume *volume, int64_t id, char out[XJ_PATH])
+{
+    sqlite3_stmt *stmt;
+    int error = prepare(volume, &stmt, "SELECT path FROM nodes WHERE id=? AND path IS NOT NULL");
+    if (error)
+        return error;
+    sqlite3_bind_int64(stmt, 1, id);
+    int rc = sqlite3_step(stmt);
+    error = rc == SQLITE_DONE ? -ENOENT : sql_error(rc);
+    if (rc == SQLITE_ROW) {
+        size_t length = (size_t)sqlite3_column_bytes(stmt, 0);
+        error = length < XJ_PATH ? 0 : -ENAMETOOLONG;
+        if (!error)
+            memcpy(out, sqlite3_column_text(stmt, 0), length + 1);
+    }
+    sqlite3_finalize(stmt);
+    return error;
+}
+
+static int check_parent(struct volume *volume, const char *path)
+{
+    char parent[XJ_PATH];
+    size_t length = strrchr(path, '/') - path;
+    if (!length) {
+        strcpy(parent, "/");
+    } else {
+        memcpy(parent, path, length);
+        parent[length] = 0;
+    }
+
+    struct node node;
+    int error = volume_stat(volume, parent, &node);
+    if (!error && !S_ISDIR(node.mode))
+        error = -ENOTDIR;
+    return error;
+}
+
+static int insert_node(struct volume *volume, const char *path, unsigned mode)
+{
+    sqlite3_stmt *stmt;
+    int error = prepare(volume, &stmt, "INSERT INTO nodes(path,mode) VALUES(?,?)");
+    if (error)
+        return error;
+    bind_path(stmt, 1, path);
+    sqlite3_bind_int(stmt, 2, mode);
+    return finish(stmt);
+}
+
+int volume_create(struct volume *volume, const char *path, unsigned mode, bool exclusive,
+                  struct node *node)
+{
+    int error = exec_sql(volume, "BEGIN IMMEDIATE");
+    if (error)
+        return error;
+    error = volume_stat(volume, path, node);
+    if (error == -ENOENT) {
+        error = check_parent(volume, path);
+        if (!error)
+            error = insert_node(volume, path, mode);
+        if (!error)
+            error = volume_fstat(volume, sqlite3_last_insert_rowid(volume->db), node);
+    } else if (!error && exclusive) {
+        error = -EEXIST;
+    }
+    return transaction_end(volume, error);
+}
+
+static int directory_empty(struct volume *volume, const char *path)
+{
+    sqlite3_stmt *stmt;
+    int error = prepare(volume, &stmt,
+        "SELECT 1 FROM nodes WHERE substr(path,1,length(?1)+1)=?1||'/' LIMIT 1");
+    if (error)
+        return error;
+    bind_path(stmt, 1, path);
+    int rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    return rc == SQLITE_ROW ? -ENOTEMPTY : sql_error(rc);
+}
+
+static int unlink_node(struct volume *volume, int64_t id)
+{
+    sqlite3_stmt *stmt;
+    int error = prepare(volume, &stmt, "UPDATE nodes SET path=NULL WHERE id=?");
+    if (error)
+        return error;
+    sqlite3_bind_int64(stmt, 1, id);
+    return finish(stmt);
+}
+
+int volume_remove(struct volume *volume, const char *path, bool directory)
+{
+    if (!strcmp(path, "/"))
+        return -EBUSY;
+    int error = exec_sql(volume, "BEGIN IMMEDIATE");
+    if (error)
+        return error;
+    struct node node;
+    error = volume_stat(volume, path, &node);
+    if (!error && S_ISDIR(node.mode) != directory)
+        error = directory ? -ENOTDIR : -EISDIR;
+    if (!error && directory)
+        error = directory_empty(volume, path);
+    if (!error)
+        error = unlink_node(volume, node.id);
+    return transaction_end(volume, error);
+}
+
+int volume_rename(struct volume *volume, const char *from, const char *to)
+{
+    if (!strcmp(from, "/") || !strcmp(to, "/"))
+        return -EBUSY;
+    size_t length = strlen(from);
+    if (!strncmp(to, from, length) && to[length] == '/')
+        return -EINVAL;
+
+    int error = exec_sql(volume, "BEGIN IMMEDIATE");
+    if (error)
+        return error;
+    struct node source, target;
+    error = volume_stat(volume, from, &source);
+    if (!error && !strcmp(from, to))
+        return transaction_end(volume, 0);
+    if (!error)
+        error = check_parent(volume, to);
+    if (!error) {
+        int result = volume_stat(volume, to, &target);
+        if (!result) {
+            if (S_ISDIR(source.mode) != S_ISDIR(target.mode))
+                error = S_ISDIR(target.mode) ? -EISDIR : -ENOTDIR;
+            if (!error && S_ISDIR(target.mode))
+                error = directory_empty(volume, to);
+            if (!error)
+                error = unlink_node(volume, target.id);
+        } else if (result != -ENOENT) {
+            error = result;
+        }
+    }
+
+    sqlite3_stmt *stmt;
+    if (!error)
+        error = prepare(volume, &stmt,
+            "SELECT 1 FROM nodes WHERE substr(path,1,length(?1)+1)=?1||'/'"
+            " AND length(CAST(?2||substr(path,length(?1)+1) AS BLOB))>=1024 LIMIT 1");
+    if (!error) {
+        bind_path(stmt, 1, from);
+        bind_path(stmt, 2, to);
+        int rc = sqlite3_step(stmt);
+        if (rc == SQLITE_ROW)
+            error = -ENAMETOOLONG;
+        else
+            error = sql_error(rc);
+        sqlite3_finalize(stmt);
+    }
+    if (!error)
+        error = prepare(volume, &stmt,
+            "UPDATE nodes SET path=?2||substr(path,length(?1)+1)"
+            " WHERE path=?1 OR substr(path,1,length(?1)+1)=?1||'/'");
+    if (!error) {
+        bind_path(stmt, 1, from);
+        bind_path(stmt, 2, to);
+        error = finish(stmt);
+    }
+    return transaction_end(volume, error);
+}
+
+int volume_mode(struct volume *volume, int64_t id, unsigned mode)
+{
+    sqlite3_stmt *stmt;
+    int error = prepare(volume, &stmt, "UPDATE nodes SET mode=(mode & ~511)|? WHERE id=?");
+    if (error)
+        return error;
+    sqlite3_bind_int(stmt, 1, mode & 0777);
+    sqlite3_bind_int64(stmt, 2, id);
+    return finish(stmt);
+}
+
+int volume_list(struct volume *volume, const char *path, volume_entry entry, void *ctx)
+{
+    struct node node;
+    int error = volume_stat(volume, path, &node);
+    if (error || !S_ISDIR(node.mode))
+        return error ? error : -ENOTDIR;
+    char prefix[XJ_PATH + 1];
+    snprintf(prefix, sizeof(prefix), "%s%s", path, strcmp(path, "/") ? "/" : "");
+    sqlite3_stmt *stmt;
+    error = prepare(volume, &stmt,
+        "SELECT substr(path,length(?1)+1),id,length(data),mtime,mode FROM nodes"
+        " WHERE substr(path,1,length(?1))=?1 AND length(path)>length(?1)"
+        " AND instr(substr(path,length(?1)+1),'/')=0 ORDER BY path");
+    if (error)
+        return error;
+    bind_path(stmt, 1, prefix);
+    int rc;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        node = read_node(stmt, 1);
+        error = entry(ctx, (const char *)sqlite3_column_text(stmt, 0), &node);
+        if (error)
+            break;
+    }
+    sqlite3_finalize(stmt);
+    return rc == SQLITE_ROW ? error : sql_error(rc);
+}
+
+static int resize_node(struct volume *volume, int64_t id, int64_t size)
+{
+    if (size < 0 || size > XJ_FILE_LIMIT)
+        return size < 0 ? -EINVAL : -EFBIG;
+    sqlite3_stmt *stmt;
+    int error = prepare(volume, &stmt,
+        "UPDATE nodes SET data=CASE WHEN length(data)>=?1 THEN substr(data,1,?1)"
+        " ELSE CAST(data||zeroblob(?1-length(data)) AS BLOB) END,mtime=CAST(strftime('%s','now') AS INTEGER) WHERE id=?2");
+    if (error)
+        return error;
+    sqlite3_bind_int64(stmt, 1, size);
+    sqlite3_bind_int64(stmt, 2, id);
+    return finish(stmt);
+}
+
+int volume_resize(struct volume *volume, int64_t id, int64_t size)
+{
+    int error = exec_sql(volume, "BEGIN IMMEDIATE");
+    if (error)
+        return error;
+    struct node node;
+    error = volume_fstat(volume, id, &node);
+    if (!error)
+        error = S_ISREG(node.mode) ? resize_node(volume, id, size) : -EISDIR;
+    return transaction_end(volume, error);
+}
+
+ssize_t volume_read(struct volume *volume, int64_t id, void *data, size_t length, int64_t offset)
+{
+    if (offset < 0)
+        return -EINVAL;
+    if (offset >= XJ_FILE_LIMIT || !length)
+        return 0;
+    sqlite3_stmt *stmt;
+    int error = prepare(volume, &stmt, "SELECT mode,substr(data,?,?) FROM nodes WHERE id=?");
+    if (error)
+        return error;
+    sqlite3_bind_int64(stmt, 1, offset + 1);
+    sqlite3_bind_int64(stmt, 2, length > XJ_FILE_LIMIT ? XJ_FILE_LIMIT : (int64_t)length);
+    sqlite3_bind_int64(stmt, 3, id);
+
+    int rc = sqlite3_step(stmt);
+    ssize_t result = rc == SQLITE_DONE ? -ENOENT : sql_error(rc);
+    if (rc == SQLITE_ROW) {
+        if (S_ISDIR(sqlite3_column_int(stmt, 0))) {
+            result = -EISDIR;
+        } else {
+            result = sqlite3_column_bytes(stmt, 1);
+            if (result)
+                memcpy(data, sqlite3_column_blob(stmt, 1), (size_t)result);
+        }
+    }
+    sqlite3_finalize(stmt);
+    return result;
+}
+
+ssize_t volume_write(struct volume *volume, int64_t id, const void *data, size_t length,
+                     int64_t *offset, bool append)
+{
+    if (*offset < 0)
+        return -EINVAL;
+    if (!length)
+        return 0;
+    int error = exec_sql(volume, "BEGIN IMMEDIATE");
+    if (error)
+        return error;
+    struct node node = {0};
+    error = volume_fstat(volume, id, &node);
+    if (!error && !S_ISREG(node.mode))
+        error = -EISDIR;
+    int64_t start = append ? node.size : *offset;
+    if (!error && (start > XJ_FILE_LIMIT || length > (size_t)(XJ_FILE_LIMIT - start)))
+        error = -EFBIG;
+    if (!error && start + (int64_t)length > node.size)
+        error = resize_node(volume, id, start + (int64_t)length);
+    sqlite3_blob *blob = NULL;
+    if (!error)
+        error = sql_error(sqlite3_blob_open(volume->db, "main", "nodes", "data", id, 1, &blob));
+    if (!error)
+        error = sql_error(sqlite3_blob_write(blob, data, (int)length, (int)start));
+    int close_error = sql_error(sqlite3_blob_close(blob));
+    if (!error)
+        error = close_error;
+
+    sqlite3_stmt *stmt;
+    if (!error)
+        error = prepare(volume, &stmt, "UPDATE nodes SET mtime=CAST(strftime('%s','now') AS INTEGER) WHERE id=?");
+    if (!error) {
+        sqlite3_bind_int64(stmt, 1, id);
+        error = finish(stmt);
+    }
+    error = transaction_end(volume, error);
+    if (error)
+        return error;
+    *offset = start + (int64_t)length;
+    return (ssize_t)length;
+}
+
+int volume_image(struct volume *volume, const char *path, void **image, size_t *size)
+{
+    sqlite3_stmt *stmt;
+    int error = prepare(volume, &stmt, "SELECT mode,data FROM nodes WHERE path=?");
+    if (error)
+        return error;
+    bind_path(stmt, 1, path);
+    int rc = sqlite3_step(stmt);
+    if (rc == SQLITE_ROW) {
+        if (!S_ISREG(sqlite3_column_int(stmt, 0))) {
+            error = -EISDIR;
+        } else {
+            *size = (size_t)sqlite3_column_bytes(stmt, 1);
+            *image = malloc(*size ? *size : 1);
+            if (!*image)
+                error = -ENOMEM;
+            else if (*size)
+                memcpy(*image, sqlite3_column_blob(stmt, 1), *size);
+        }
+    } else {
+        error = rc == SQLITE_DONE ? -ENOENT : sql_error(rc);
+    }
+    sqlite3_finalize(stmt);
+    return error;
+}
+
+int volume_replace(struct volume *volume, const char *path, const void *data, size_t size,
+                   unsigned mode)
+{
+    if (size > XJ_FILE_LIMIT)
+        return -EFBIG;
+    int error = exec_sql(volume, "BEGIN IMMEDIATE");
+    if (error)
+        return error;
+    struct node node;
+    error = volume_stat(volume, path, &node);
+    if (error == -ENOENT) {
+        error = check_parent(volume, path);
+        if (!error)
+            error = insert_node(volume, path, S_IFREG | (mode & 0777));
+    } else if (!error && !S_ISREG(node.mode)) {
+        error = -EISDIR;
+    }
+
+    sqlite3_stmt *stmt;
+    if (!error)
+        error = prepare(volume, &stmt, "UPDATE nodes SET data=?,mtime=CAST(strftime('%s','now') AS INTEGER) WHERE path=?");
+    if (!error) {
+        sqlite3_bind_blob(stmt, 1, data, (int)size, SQLITE_STATIC);
+        bind_path(stmt, 2, path);
+        error = finish(stmt);
+    }
+    return transaction_end(volume, error);
+}
+
+int volume_clipboard(struct volume *volume, char **text, size_t *size)
+{
+    sqlite3_stmt *stmt;
+    int error = prepare(volume, &stmt, "SELECT text FROM clipboard WHERE id=1");
+    if (error)
+        return error;
+    int rc = sqlite3_step(stmt);
+    if (rc == SQLITE_ROW || rc == SQLITE_DONE) {
+        *size = rc == SQLITE_ROW ? (size_t)sqlite3_column_bytes(stmt, 0) : 0;
+        *text = malloc(*size + 1);
+        if (!*text) {
+            error = -ENOMEM;
+        } else {
+            if (*size)
+                memcpy(*text, sqlite3_column_blob(stmt, 0), *size);
+            (*text)[*size] = 0;
+        }
+    } else {
+        error = sql_error(rc);
+    }
+    sqlite3_finalize(stmt);
+    return error;
+}
+
+int volume_set_clipboard(struct volume *volume, const char *text, size_t size)
+{
+    if (size > 1048576)
+        return -EFBIG;
+    sqlite3_stmt *stmt;
+    int error = prepare(volume, &stmt, "INSERT OR REPLACE INTO clipboard VALUES(1,?)");
+    if (error)
+        return error;
+    sqlite3_bind_blob(stmt, 1, text, (int)size, SQLITE_STATIC);
+    return finish(stmt);
+}

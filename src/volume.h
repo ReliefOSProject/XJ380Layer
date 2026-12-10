@@ -1,0 +1,47 @@
+// SPDX-License-Identifier: Apache-2.0
+#ifndef XJ380LAYER_VOLUME_H
+#define XJ380LAYER_VOLUME_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <sys/types.h>
+
+enum { XJ_PATH = 1024, XJ_NAME = 256, XJ_FILE_LIMIT = 128 * 1024 * 1024 };
+
+struct sqlite3;
+
+struct volume {
+    struct sqlite3 *db;
+    int lock;
+};
+
+struct node {
+    int64_t id;
+    int64_t size;
+    int64_t time;
+    unsigned mode;
+};
+
+typedef int (*volume_entry)(void *, const char *, const struct node *);
+
+int volume_open(struct volume *);
+void volume_close(struct volume *);
+int volume_path(const char *cwd, const char *path, char out[XJ_PATH]);
+int volume_stat(struct volume *, const char *path, struct node *);
+int volume_fstat(struct volume *, int64_t id, struct node *);
+int volume_fdpath(struct volume *, int64_t id, char out[XJ_PATH]);
+int volume_create(struct volume *, const char *path, unsigned mode, bool exclusive, struct node *);
+int volume_remove(struct volume *, const char *path, bool directory);
+int volume_rename(struct volume *, const char *from, const char *to);
+int volume_mode(struct volume *, int64_t id, unsigned mode);
+int volume_list(struct volume *, const char *path, volume_entry, void *);
+int volume_resize(struct volume *, int64_t id, int64_t size);
+ssize_t volume_read(struct volume *, int64_t id, void *data, size_t length, int64_t offset);
+ssize_t volume_write(struct volume *, int64_t id, const void *data, size_t length, int64_t *offset, bool append);
+int volume_image(struct volume *, const char *path, void **image, size_t *size);
+int volume_replace(struct volume *, const char *path, const void *data, size_t size, unsigned mode);
+int volume_clipboard(struct volume *, char **text, size_t *size);
+int volume_set_clipboard(struct volume *, const char *text, size_t size);
+
+#endif

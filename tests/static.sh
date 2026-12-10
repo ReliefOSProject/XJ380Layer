@@ -6,6 +6,9 @@ output=$1
 compiler=$2
 src=$(dirname "$0")
 mkdir -p "$output/tests"
+xdg=$(mktemp -d "$output/tests/.xdg.XXXXXXXX")
+trap 'rm -rf "$xdg"' EXIT HUP INT TERM
+export XDG_DATA_HOME=$xdg
 "$compiler" -nostdlib -static -no-pie -Wl,-Ttext=0x200000 -o "$output/tests/entry.elf" "$src/entry.S"
 status=0
 text=$("$output/src/xj380" "$output/tests/entry.elf" '' ' "literal"' ) || status=$?
@@ -17,3 +20,16 @@ status=0
 "$output/src/xj380" "$output/tests/truncated.elf" 2>"$output/tests/truncated.log" || status=$?
 test "$status" = 126
 printf '%s\n' 'Static ELF, entry vectors, high syscall bits, and malformed ELF passed'
+
+"$compiler" -nostdlib -static -no-pie -Wl,-Ttext=0x200000 -o "$output/tests/volume.elf" "$src/volume.S"
+runners=
+for run in 1 2 3 4 5 6 7 8 9 10 11 12; do
+    "$output/src/xj380" "$output/tests/volume.elf" w &
+    runners="$runners $!"
+done
+for runner in $runners; do
+    wait "$runner"
+done
+"$output/src/xj380" "$output/tests/volume.elf" r
+test -s "$xdg/xj380layer/volume.sqlite3"
+printf '%s\n' 'Concurrent append and restart persistence passed'

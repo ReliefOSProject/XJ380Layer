@@ -57,6 +57,14 @@ int file_image(const char *path, void **image, size_t *size)
     return result;
 }
 
+int guest_check(struct guest *guest, uint64_t address, size_t size, int prot)
+{
+    if (!size)
+        return 0;
+    return (address < XJ_ADDRESS_LIMIT && size <= XJ_ADDRESS_LIMIT - address &&
+            IsValidMemory(guest->cpu, address, size, prot)) ? 0 : -EFAULT;
+}
+
 int guest_read(struct guest *guest, void *out, uint64_t address, size_t size)
 {
     if (!size)
@@ -104,12 +112,32 @@ _Noreturn void guest_exit(struct guest *guest, int status)
     siglongjmp(guest->cpu->onhalt, 1);
 }
 
-int guest_execute(const void *image, size_t size, char *const argv[], char *const env[])
+int guest_execute(const void *image, size_t size, char *const argv[], char *const env[],
+                  const struct run_options *options)
 {
     struct guest *guest = calloc(1, sizeof(*guest));
     if (!guest)
         return -ENOMEM;
     guest->trace = getenv("XJ380_TRACE") != NULL;
+    guest->options = options;
+    int result = volume_open(&guest->volume);
+    if (result) {
+        free(guest);
+        return result;
+    }
+    strcpy(guest->cwd, "/");
+    if (options->cwd) {
+        struct node node;
+        result = volume_path("/", options->cwd, guest->cwd);
+        if (!result)
+            result = volume_stat(&guest->volume, guest->cwd, &node);
+        if (!result && !S_ISDIR(node.mode))
+            result = -ENOTDIR;
+    }
+    if (!result)
+        result = files_init(guest);
+    if (result)
+        goto out;
 
     FLAG_nolinear = true;
     InitMap();
@@ -117,7 +145,7 @@ int guest_execute(const void *image, size_t size, char *const argv[], char *cons
 
     struct System *system = NewSystem(XED_MACHINE_MODE_LONG);
     struct Machine *machine = system ? NewMachine(system, NULL) : NULL;
-    int result = -ENOMEM;
+    result = -ENOMEM;
     if (machine) {
         current_guest = guest;
         guest->cpu = g_machine = machine;
@@ -135,6 +163,10 @@ int guest_execute(const void *image, size_t size, char *const argv[], char *cons
     } else if (system) {
         FreeSystem(system);
     }
+out:
+    xapi_files_reset(guest);
+    files_close(guest, false);
+    volume_close(&guest->volume);
     free(guest);
     return result;
 }

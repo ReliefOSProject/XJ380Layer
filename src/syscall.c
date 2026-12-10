@@ -13,36 +13,18 @@
 
 extern struct guest *current_guest;
 
-static int64_t stdio_io(struct guest *guest, int fd, uint64_t address, uint64_t size, int writing)
-{
-    char buffer[8192];
-    if (fd < 0 || fd > 2)
-        return -EBADF;
-    if (size > sizeof(buffer))
-        size = sizeof(buffer);
-    if (writing) {
-        int error = guest_read(guest, buffer, address, size);
-        if (error)
-            return error;
-        ssize_t count = write(fd, buffer, size);
-        return count < 0 ? -errno : count;
-    }
-    if (size && !IsValidMemory(guest->cpu, address, size, PROT_WRITE))
-        return -EFAULT;
-    ssize_t count = read(fd, buffer, size);
-    if (count < 0)
-        return -errno;
-    int error = guest_write(guest, address, buffer, count);
-    return error ? error : count;
-}
-
 static int64_t dispatch(struct guest *guest, uint64_t number, const uint64_t args[6])
 {
+    int64_t result = file_call(guest, number, args);
+    if (result != XJ_UNHANDLED)
+        return result;
+    result = xapi_file_call(guest, number, args);
+    if (result != XJ_UNHANDLED)
+        return result;
+    result = memory_call(guest, number, args);
+    if (result != XJ_UNHANDLED)
+        return result;
     switch (number) {
-    case 0:
-        return stdio_io(guest, (int)args[0], args[1], args[2], 0);
-    case 1:
-        return stdio_io(guest, (int)args[0], args[1], args[2], 1);
     case 60:
     case 231:
         guest_exit(guest, (int)args[0]);

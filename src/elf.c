@@ -134,6 +134,7 @@ static int load_segments(struct guest *guest, const void *image, size_t size,
     if (!result) {
         guest->cpu->ip = elf->e_entry;
         system->brk = last;
+        guest->brk_base = guest->program_break = last;
         system->automap = UINT64_C(0x100000000);
     }
     return result;

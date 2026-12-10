@@ -19,3 +19,9 @@ licenses. The build uses Linux 6.12's directory Kbuild rules and fixdep.
 The current implementation loads fixed-address static ELF executables and
 supports standard input, output, and exit. `XJ380_TRACE=1` logs syscall
 numbers and results.
+
+Each Linux user has a persistent volume at
+`${XDG_DATA_HOME:-$HOME/.local/share}/xj380layer/volume.sqlite3`. Concurrent
+processes share the same volume. Guest paths resolve inside that database.
+The syscall dispatcher also provides private guest mappings, standard
+descriptors, directory enumeration and XAPI file operations.
