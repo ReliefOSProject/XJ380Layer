@@ -7,6 +7,7 @@
 #include "files.h"
 
 struct Machine;
+struct saved_signal;
 struct gui;
 struct audio;
 struct file_view;
@@ -21,6 +22,7 @@ enum {
     XJ_VECTOR_LIMIT = 4096,
     XJ_CALL_STACK_SIZE = 128 * 1024,
     XJ_THREAD_LIMIT = 64,
+    XJ_SIGNAL_COUNT = 32,
     XJ_TERMINAL_BYTES = 1024,
 };
 
@@ -32,6 +34,10 @@ struct run_options {
     bool host_clipboard;
 };
 
+struct guest_sigaction {
+    uint64_t handler, flags, restorer, mask;
+};
+
 struct guest {
     struct Machine *cpu;
     struct Machine *replacement;
@@ -39,6 +45,8 @@ struct guest {
     int trace;
     int parent_pid;
     struct volume_task task;
+    struct guest_sigaction signal_actions[XJ_SIGNAL_COUNT];
+    struct saved_signal *signal_frames;
     int vfork_pipe;
     int terminal_master;
     bool terminal_owner, terminal_child;
@@ -83,6 +91,13 @@ int guest_release(struct guest *guest, uint64_t addr, uint64_t bytes);
 int64_t system_call(struct guest *, uint64_t, const uint64_t[6]);
 int64_t memory_call(struct guest *, uint64_t, const uint64_t[6]);
 int64_t process_call(struct guest *, uint64_t, const uint64_t[6]);
+void guest_signals_start(void);
+void guest_signals_fork(struct guest *);
+void guest_signals_discard(struct guest *, struct Machine *);
+void guest_signals_exec(struct guest *, struct Machine *);
+void guest_signals_poll(struct guest *);
+int guest_signal_self(struct guest *, unsigned);
+int64_t guest_signal_call(struct guest *, uint64_t, const uint64_t[6]);
 void task_register(struct guest *, const char *);
 void task_window(struct guest *, int);
 int64_t task_call(struct guest *, uint64_t, const uint64_t[6]);

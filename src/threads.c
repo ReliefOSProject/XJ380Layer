@@ -35,8 +35,10 @@ static void discard_destructors(struct tls_destructor *first)
 
 static void release_thread(struct guest *guest, struct guest_thread *thread)
 {
-    if (thread->cpu)
+    if (thread->cpu) {
+        guest_signals_discard(guest, thread->cpu);
         FreeMachine(thread->cpu);
+    }
     if (thread->stack)
         guest_release(guest, thread->stack, STACK_SIZE);
     if (thread->tls_mapping)
@@ -138,6 +140,7 @@ static void run_thread(struct guest *guest, struct guest_thread *thread)
     thread->cpu->canhalt = true;
     int reason = sigsetjmp(thread->cpu->onhalt, 1);
     if (!reason) {
+        guest_signals_poll(guest);
         for (unsigned i = 0; i < 4096; i++)
             ExecuteInstruction(thread->cpu);
     }

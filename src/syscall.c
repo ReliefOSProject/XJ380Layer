@@ -44,6 +44,9 @@ static int64_t dispatch(struct guest *guest, uint64_t number, const uint64_t arg
     result = thread_call(guest, number, args);
     if (result != XJ_UNHANDLED)
         return result;
+    result = guest_signal_call(guest, number, args);
+    if (result != XJ_UNHANDLED)
+        return result;
     switch (number) {
     case 7448: case 7449: case 7472:
         return task_call(guest, number, args);
@@ -75,4 +78,5 @@ void __wrap_OpSyscall(P)
     if (current_guest->trace)
         fprintf(stderr, "xj380: syscall %" PRIu64 " -> %" PRId64 "\n", number, result);
     Put64(m->ax, result);
+    guest_signals_poll(current_guest);
 }

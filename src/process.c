@@ -5,6 +5,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
@@ -82,6 +83,7 @@ static int64_t fork_guest(struct guest *guest)
         terminal_reset(guest);
         memset(guest->children, 0, sizeof(guest->children));
         guest->parent_pid = parent;
+        guest_signals_fork(guest);
         guest->task.pid = 0;
     } else if (child > 0) {
         guest->children[slot] = child;
@@ -257,10 +259,12 @@ int64_t process_call(struct guest *guest, uint64_t number, const uint64_t a[6])
     case 61:
         return wait_guest(guest, a);
     case 62: {
-        pid_t pid = (pid_t)a[0];
-        if (pid <= 0 || a[1] >= NSIG)
+        if (!a[0] || a[0] > INT_MAX || a[1] >= XJ_SIGNAL_COUNT)
             return -EINVAL;
-        bool owned = pid == getpid();
+        pid_t pid = (pid_t)a[0];
+        if (pid == getpid())
+            return guest_signal_self(guest, a[1]);
+        bool owned = false;
         for (size_t i = 0; !owned && i < sizeof(guest->children) / sizeof(guest->children[0]); i++)
             owned = guest->children[i] == pid;
         if (!owned)

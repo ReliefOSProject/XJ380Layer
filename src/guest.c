@@ -219,6 +219,7 @@ static int run_cpu(struct guest *guest)
             if (error)
                 return error;
             for (;;) {
+                guest_signals_poll(guest);
                 gui_poll(guest);
                 threads_run(guest);
                 for (unsigned i = 0; i < 4096; i++)
@@ -233,6 +234,7 @@ static int run_cpu(struct guest *guest)
             xapi_files_reset(guest);
             files_close(guest, true);
             threads_close(guest);
+            guest_signals_exec(guest, guest->replacement);
             FreeMachine(cpu);
             guest->cpu = g_machine = guest->replacement;
             guest->replacement = NULL;
@@ -289,10 +291,12 @@ int guest_execute(const void *image, size_t size, char *const argv[], char *cons
         guest->cpu = g_machine = machine;
         result = guest_load(guest, image, size, argv[0], argv, env);
         if (!result) {
+            guest_signals_start();
             task_register(guest, argv[0]);
             result = run_cpu(guest);
         }
         threads_close(guest);
+        guest_signals_discard(guest, guest->cpu);
         FreeMachine(guest->cpu);
         g_machine = NULL;
         current_guest = NULL;
