@@ -14,7 +14,10 @@
 #define DT_RELR 36
 #endif
 
-enum { OBJECTS = 32, DEPENDENCIES = 32, SYMBOLS = 65536, TABLE_ENTRIES = 262144 };
+enum {
+    OBJECTS = 32, DEPENDENCIES = 32, SYMBOLS = 65536, TABLE_ENTRIES = 262144,
+    TLS_LIMIT = 16 * 1024 * 1024, STUB_SIZE = 16,
+};
 
 struct module {
     struct elf_object elf;
@@ -26,15 +29,56 @@ struct module {
     size_t dependency_count, symbols;
     unsigned initialization;
     bool symbolic;
+    uint64_t tls_offset;
+    void *tls_template;
 };
 
 struct rtld {
     struct module modules[OBJECTS];
     size_t count, initialized;
     size_t order[OBJECTS];
-    uint64_t finalizer;
+    uint64_t stubs, tls_size, tls_align;
     bool finished;
 };
+
+static uint64_t align_up(uint64_t value, uint64_t alignment)
+{
+    return (value + alignment - 1) & ~(alignment - 1);
+}
+
+static uint64_t stub(const struct rtld *rtld, uint64_t syscall)
+{
+    return rtld->stubs + (syscall - XJ_RTLD_FINI) * STUB_SIZE;
+}
+
+static int install_stubs(struct guest *guest)
+{
+    uint64_t address = guest_alloc(guest, XJ_PAGE, PROT_READ | PROT_WRITE);
+    if (!address)
+        return -ENOMEM;
+    guest->rtld->stubs = address;
+    for (uint64_t number = XJ_RTLD_FINI; number <= XJ_THREAD_RETURN; number++) {
+        unsigned char code[STUB_SIZE] = {0};
+        size_t offset = 0;
+        if (number == XJ_THREAD_RETURN) {
+            code[offset++] = 0x48; // mov %rax, %rdi
+            code[offset++] = 0x89;
+            code[offset++] = 0xc7;
+        }
+        code[offset++] = 0xb8; // mov syscall, %eax
+        uint32_t immediate = number;
+        memcpy(code + offset, &immediate, sizeof(immediate));
+        offset += sizeof(immediate);
+        code[offset++] = 0x0f;
+        code[offset++] = 0x05; // syscall
+        code[offset] = 0xc3;   // ret
+        int error = guest_write(guest, stub(guest->rtld, number), code, sizeof(code));
+        if (error)
+            return error;
+    }
+    return ProtectVirtual(guest->cpu->system, address, XJ_PAGE, PROT_READ | PROT_EXEC, false) < 0
+        ? -errno : 0;
+}
 
 static bool object_range(const struct module *m, uint64_t relative, uint64_t bytes)
 {
@@ -193,14 +237,25 @@ static int library_image(struct guest *guest, const struct module *from, const c
         }
     }
     int error = library_from(guest, "/system/lib", name, path, image, size);
-    if (error != -ENOENT || strcmp(name, "libxapi.so.1"))
+    if (error != -ENOENT)
         return error;
     extern const unsigned char bundle_xapi[], bundle_xapi_end[];
-    *size = (uintptr_t)bundle_xapi_end - (uintptr_t)bundle_xapi;
+    extern const unsigned char bundle_native_runtime[], bundle_native_runtime_end[];
+    const unsigned char *start, *end;
+    if (!strcmp(name, "libxapi.so.1")) {
+        start = bundle_xapi;
+        end = bundle_xapi_end;
+    } else if (!strcmp(name, "libnative-runtime.so.1")) {
+        start = bundle_native_runtime;
+        end = bundle_native_runtime_end;
+    } else {
+        return error;
+    }
+    *size = (uintptr_t)end - (uintptr_t)start;
     *image = malloc(*size);
     if (!*image)
         return -ENOMEM;
-    memcpy(*image, bundle_xapi, *size);
+    memcpy(*image, start, *size);
     return 0;
 }
 
@@ -293,9 +348,14 @@ static int symbol_value(const struct module *m, const Elf64_Sym *sym, uint64_t *
     return 0;
 }
 
-static int lookup(struct guest *guest, const struct module *from, size_t index, uint64_t *value)
+struct resolution {
+    const struct module *module;
+    Elf64_Sym symbol;
+    uint64_t builtin;
+};
+
+static int lookup(struct guest *guest, const struct module *from, size_t index, struct resolution *result)
 {
-    *value = 0;
     if (!index)
         return 0;
     Elf64_Sym sym;
@@ -304,8 +364,11 @@ static int lookup(struct guest *guest, const struct module *from, size_t index, 
         return error;
     unsigned binding = ELF64_ST_BIND(sym.st_info);
     if (sym.st_shndx != SHN_UNDEF &&
-        (binding == STB_LOCAL || ELF64_ST_VISIBILITY(sym.st_other) != STV_DEFAULT || from->symbolic))
-        return symbol_value(from, &sym, value);
+        (binding == STB_LOCAL || ELF64_ST_VISIBILITY(sym.st_other) != STV_DEFAULT || from->symbolic)) {
+        result->module = from;
+        result->symbol = sym;
+        return 0;
+    }
     char name[XJ_PATH];
     error = string_at(guest, from, sym.st_name, name, sizeof(name));
     if (error)
@@ -314,15 +377,59 @@ static int lookup(struct guest *guest, const struct module *from, size_t index, 
         const struct module *m = &guest->rtld->modules[i];
         Elf64_Sym found;
         error = named_symbol(guest, m, name, &found);
-        if (!error)
-            return symbol_value(m, &found, value);
+        if (!error) {
+            result->module = m;
+            result->symbol = found;
+            return 0;
+        }
         if (error != -ENOENT)
             return error;
+    }
+    if (!strcmp(name, "__tls_get_addr")) {
+        result->builtin = stub(guest->rtld, XJ_TLS_ADDRESS);
+        return 0;
+    }
+    if (!strcmp(name, "__cxa_thread_atexit") || !strcmp(name, "__cxa_thread_atexit_impl")) {
+        if (from->elf.abi < 3)
+            return -ENOTSUP;
+        result->builtin = stub(guest->rtld, XJ_TLS_DESTRUCTOR);
+        return 0;
     }
     if (binding == STB_WEAK)
         return 0;
     fprintf(stderr, "xj380: %s: unresolved symbol %s\n", from->path, name);
     return -ELIBBAD;
+}
+
+static int tls_relocation(struct guest *guest, const struct module *from, const Elf64_Rela *rela,
+                          uint64_t *value)
+{
+    unsigned type = ELF64_R_TYPE(rela->r_info);
+    size_t index = ELF64_R_SYM(rela->r_info);
+    struct resolution found = {0};
+    int error = lookup(guest, from, index, &found);
+    if (error)
+        return error;
+    if (from->elf.abi < 2)
+        return -ENOTSUP;
+    if (index && found.module && ELF64_ST_TYPE(found.symbol.st_info) != STT_TLS)
+        return -ENOEXEC;
+    const struct module *module = index ? found.module : from;
+    if (!module) {
+        if (type == R_X86_64_TPOFF64)
+            return -ENOTSUP;
+        *value = 0;
+        return 0;
+    }
+    if (!module->elf.tls_size || found.symbol.st_value >= module->elf.tls_size)
+        return -ENOEXEC;
+    if (type == R_X86_64_DTPMOD64)
+        *value = module - guest->rtld->modules + 1;
+    else if (type == R_X86_64_DTPOFF64)
+        *value = found.symbol.st_value + rela->r_addend;
+    else
+        *value = found.symbol.st_value + rela->r_addend - module->tls_offset;
+    return 0;
 }
 
 static int relocate(struct guest *guest, const struct module *m, uint64_t offset, uint64_t size)
@@ -346,12 +453,22 @@ static int relocate(struct guest *guest, const struct module *m, uint64_t offset
         case R_X86_64_RELATIVE:
             value = m->elf.base + rela.r_addend;
             break;
-        case R_X86_64_64: case R_X86_64_GLOB_DAT: case R_X86_64_JUMP_SLOT:
-            error = lookup(guest, m, ELF64_R_SYM(rela.r_info), &value);
+        case R_X86_64_64: case R_X86_64_GLOB_DAT: case R_X86_64_JUMP_SLOT: {
+            struct resolution found = {0};
+            error = lookup(guest, m, ELF64_R_SYM(rela.r_info), &found);
+            value = found.builtin;
+            if (!error && found.module)
+                error = symbol_value(found.module, &found.symbol, &value);
             if (error)
                 return error;
             if (ELF64_R_TYPE(rela.r_info) == R_X86_64_64)
                 value += rela.r_addend;
+            break;
+        }
+        case R_X86_64_DTPMOD64: case R_X86_64_DTPOFF64: case R_X86_64_TPOFF64:
+            error = tls_relocation(guest, m, &rela, &value);
+            if (error)
+                return error;
             break;
         default:
             fprintf(stderr, "xj380: %s: unsupported relocation %u\n",
@@ -363,6 +480,33 @@ static int relocate(struct guest *guest, const struct module *m, uint64_t offset
             return error;
     }
     return 0;
+}
+
+static int layout_tls(struct rtld *rtld)
+{
+    rtld->tls_align = 16;
+    for (size_t i = 0; i < rtld->count; i++) {
+        struct module *m = &rtld->modules[i];
+        if (!m->elf.tls_size)
+            continue;
+        rtld->tls_size = align_up(rtld->tls_size + m->elf.tls_size, m->elf.tls_align);
+        if (rtld->tls_size > TLS_LIMIT)
+            return -E2BIG;
+        m->tls_offset = rtld->tls_size;
+        if (m->elf.tls_align > rtld->tls_align)
+            rtld->tls_align = m->elf.tls_align;
+    }
+    return 0;
+}
+
+static int snapshot_tls(struct guest *guest, struct module *m)
+{
+    if (!m->elf.tls_files)
+        return 0;
+    m->tls_template = malloc(m->elf.tls_files);
+    if (!m->tls_template)
+        return -ENOMEM;
+    return object_read(guest, m, m->elf.tls_addr, m->tls_template, m->elf.tls_files);
 }
 
 int rtld_prepare(struct guest *guest, const struct elf_object *main, const char *name)
@@ -378,11 +522,17 @@ int rtld_prepare(struct guest *guest, const struct elf_object *main, const char 
         error = read_dynamic(guest, &rtld->modules[0]);
     if (!error)
         error = load_dependencies(guest);
+    if (!error)
+        error = layout_tls(rtld);
+    if (!error)
+        error = install_stubs(guest);
     for (size_t i = 0; !error && i < rtld->count; i++) {
         struct module *m = &rtld->modules[i];
         error = relocate(guest, m, m->tag[DT_RELA], m->tag[DT_RELASZ]);
         if (!error)
             error = relocate(guest, m, m->tag[DT_JMPREL], m->tag[DT_PLTRELSZ]);
+        if (!error)
+            error = snapshot_tls(guest, m);
         uint64_t start = m->elf.relro_start, size = m->elf.relro_end - start;
         if (!error && size) {
             if (!object_range(m, start, size))
@@ -392,6 +542,50 @@ int rtld_prepare(struct guest *guest, const struct elf_object *main, const char 
         }
     }
     return error;
+}
+
+int rtld_thread_pointer(struct guest *guest, uint64_t *mapping, uint64_t *bytes, uint64_t *pointer)
+{
+    struct rtld *rtld = guest->rtld;
+    if (!rtld)
+        return -EINVAL;
+    uint64_t length = rtld->tls_size + rtld->tls_align + 16;
+    uint64_t base = guest_alloc(guest, length, PROT_READ | PROT_WRITE);
+    if (!base)
+        return -ENOMEM;
+    uint64_t fs = align_up(base + rtld->tls_size, rtld->tls_align);
+    int error = guest_write(guest, fs, &fs, sizeof(fs));
+    for (size_t i = 0; !error && i < rtld->count; i++) {
+        const struct module *m = &rtld->modules[i];
+        if (m->elf.tls_files)
+            error = guest_write(guest, fs - m->tls_offset, m->tls_template, m->elf.tls_files);
+    }
+    if (error) {
+        guest_release(guest, base, length);
+        return error;
+    }
+    *mapping = base;
+    *bytes = length;
+    *pointer = fs;
+    return 0;
+}
+
+int64_t rtld_tls_address(struct guest *guest, uint64_t index)
+{
+    uint64_t pair[2];
+    if (!guest->rtld || guest_read(guest, pair, index, sizeof(pair)) ||
+        !pair[0] || pair[0] > guest->rtld->count)
+        return 0;
+    const struct module *m = &guest->rtld->modules[pair[0] - 1];
+    uint64_t fs = guest->cpu->fs.base;
+    if (pair[1] >= m->elf.tls_size || fs < m->tls_offset)
+        return 0;
+    return fs - m->tls_offset + pair[1];
+}
+
+uint64_t rtld_thread_return(struct guest *guest)
+{
+    return stub(guest->rtld, XJ_THREAD_RETURN);
 }
 
 static int invoke(struct guest *guest, uint64_t address, const uint64_t args[6])
@@ -445,13 +639,11 @@ static int initialize(struct guest *guest, size_t index, const uint64_t args[6])
 int rtld_start(struct guest *guest, const uint64_t args[6])
 {
     struct rtld *rtld = guest->rtld;
-    static const unsigned char code[] = {0xb8, 0x00, 0xf0, 0xff, 0xff, 0x0f, 0x05, 0xc3};
-    rtld->finalizer = guest_alloc(guest, XJ_PAGE, PROT_READ | PROT_WRITE);
-    if (!rtld->finalizer)
-        return -ENOMEM;
-    int error = guest_write(guest, rtld->finalizer, code, sizeof(code));
-    if (!error && ProtectVirtual(guest->cpu->system, rtld->finalizer, XJ_PAGE, PROT_READ | PROT_EXEC, false) < 0)
-        error = -errno;
+    uint64_t mapping, bytes, pointer;
+    int error = rtld_thread_pointer(guest, &mapping, &bytes, &pointer);
+    if (!error)
+        guest->cpu->fs.base = pointer;
+    uint64_t finalizer = stub(rtld, XJ_RTLD_FINI);
     for (size_t i = 0; !error && i < rtld->count; i++) {
         struct module *m = &rtld->modules[i];
         if (strcmp(m->soname, "libxapi.so.1"))
@@ -462,7 +654,7 @@ int rtld_start(struct guest *guest, const uint64_t args[6])
         if (!error)
             error = symbol_value(m, &sym, &bootstrap);
         if (!error) {
-            const uint64_t init[6] = {args[0], args[1], args[2], rtld->finalizer, 0, 0};
+            const uint64_t init[6] = {args[0], args[1], args[2], finalizer, 0, 0};
             error = invoke(guest, bootstrap, init);
         }
         break;
@@ -472,7 +664,7 @@ int rtld_start(struct guest *guest, const uint64_t args[6])
     if (!error)
         error = initialize(guest, 0, args);
     if (!error)
-        Put64(guest->cpu->dx, rtld->finalizer);
+        Put64(guest->cpu->dx, finalizer);
     return error;
 }
 
@@ -482,6 +674,7 @@ int64_t rtld_finish(struct guest *guest)
     if (!rtld || rtld->finished)
         return 0;
     rtld->finished = true;
+    thread_destruct(guest);
     const uint64_t args[6] = {0};
     while (rtld->initialized) {
         const struct module *m = &rtld->modules[rtld->order[--rtld->initialized]];
@@ -491,11 +684,16 @@ int64_t rtld_finish(struct guest *guest)
         if (error)
             return error;
     }
+    thread_destruct(guest);
     return 0;
 }
 
 void rtld_close(struct guest *guest)
 {
+    if (!guest->rtld)
+        return;
+    for (size_t i = 0; i < guest->rtld->count; i++)
+        free(guest->rtld->modules[i].tls_template);
     free(guest->rtld);
     guest->rtld = NULL;
 }

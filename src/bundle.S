@@ -16,5 +16,6 @@ asset background, fm_bg.png
 asset folder_icon, folder.png
 asset terminal_icon, terminal.png
 asset xapi, libxapi.so.1
+asset native_runtime, libnative-runtime.so.1
 
 .section .note.GNU-stack,"",@progbits

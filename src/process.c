@@ -60,6 +60,8 @@ static int64_t fork_guest(struct guest *guest)
 {
     if (guest->vfork_pipe >= 0)
         return -EINVAL;
+    if (thread_resources(guest))
+        return -ENOTSUP;
     size_t limit = sizeof(guest->children) / sizeof(guest->children[0]);
     size_t slot = 0;
     while (slot < limit && guest->children[slot])
@@ -109,6 +111,8 @@ static int64_t vfork_guest(struct guest *guest)
 
 static int64_t exec_guest(struct guest *guest, const uint64_t args[6], bool inherit_env)
 {
+    if (guest->active_thread)
+        return -ENOTSUP;
     char path[XJ_PATH];
     char **argv = NULL, **env = NULL;
     int error = guest_path(guest, AT_FDCWD, args[0], path);

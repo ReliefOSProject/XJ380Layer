@@ -12,6 +12,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "blink/machine.h"
+
 static bool clock_id(uint64_t id)
 {
     return id == CLOCK_REALTIME || id == CLOCK_MONOTONIC || id == CLOCK_PROCESS_CPUTIME_ID ||
@@ -129,8 +131,10 @@ int64_t system_call(struct guest *guest, uint64_t number, const uint64_t a[6])
         return sched_yield() < 0 ? -errno : 0;
     case 35:
         return sleep_time(guest, a[0], a[1], CLOCK_MONOTONIC, 0);
-    case 39: case 186: case 218:
+    case 39:
         return getpid();
+    case 186: case 218:
+        return guest->active_thread ? guest->cpu->tid : getpid();
     case 63: {
         const char names[6][65] = {"XJ380", "xj380layer", "XSK2.1", "XJ380Layer", "x86_64", ""};
         return guest_write(guest, a[0], names, sizeof(names));

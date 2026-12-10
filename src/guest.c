@@ -110,19 +110,18 @@ int guest_string(struct guest *guest, uint64_t address, char *out, size_t size)
 
 int64_t guest_call(struct guest *guest, uint64_t address, const uint64_t a[6])
 {
-    enum { CALL_STACK_SIZE = 128 * 1024 };
     if (guest_check(guest, address, 1, PROT_EXEC))
         return -EFAULT;
     if (!guest->function_stack) {
-        guest->function_stack = guest_alloc(guest, CALL_STACK_SIZE, PROT_READ | PROT_WRITE);
+        guest->function_stack = guest_alloc(guest, XJ_CALL_STACK_SIZE, PROT_READ | PROT_WRITE);
         if (!guest->function_stack)
             return -ENOMEM;
     }
     const uint64_t sentinel = XJ_ADDRESS_LIMIT - 1;
     struct Machine *machine = guest->cpu;
     uint64_t top = guest->call_depth ? (Get64(machine->sp) - 128) & ~UINT64_C(15)
-                                     : guest->function_stack + CALL_STACK_SIZE;
-    if (top < guest->function_stack + XJ_PAGE || top > guest->function_stack + CALL_STACK_SIZE)
+                                     : guest->function_stack + XJ_CALL_STACK_SIZE;
+    if (top < guest->function_stack + XJ_PAGE || top > guest->function_stack + XJ_CALL_STACK_SIZE)
         return -EFAULT;
     uint64_t stack = top - 8;
     int error = guest_write(guest, stack, &sentinel, 8);
@@ -160,7 +159,7 @@ int64_t guest_call(struct guest *guest, uint64_t address, const uint64_t a[6])
 _Noreturn void guest_exit(struct guest *guest, int status)
 {
     guest->status = status & 255;
-    siglongjmp(guest->cpu->onhalt, 1);
+    siglongjmp(guest->cpu->onhalt, guest->active_thread ? 3 : 1);
 }
 
 static struct Machine *new_cpu(void)
@@ -219,6 +218,7 @@ static int run_cpu(struct guest *guest)
                 return error;
             for (;;) {
                 gui_poll(guest);
+                threads_run(guest);
                 for (unsigned i = 0; i < 4096; i++)
                     ExecuteInstruction(cpu);
             }
@@ -227,6 +227,7 @@ static int run_cpu(struct guest *guest)
             gui_close(guest, 0);
             xapi_files_reset(guest);
             files_close(guest, true);
+            threads_close(guest);
             FreeMachine(cpu);
             guest->cpu = g_machine = guest->replacement;
             guest->replacement = NULL;
@@ -283,6 +284,7 @@ int guest_execute(const void *image, size_t size, char *const argv[], char *cons
         result = guest_load(guest, image, size, argv[0], argv, env);
         if (!result)
             result = run_cpu(guest);
+        threads_close(guest);
         FreeMachine(guest->cpu);
         g_machine = NULL;
         current_guest = NULL;

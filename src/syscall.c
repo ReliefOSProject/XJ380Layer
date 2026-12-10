@@ -37,9 +37,12 @@ static int64_t dispatch(struct guest *guest, uint64_t number, const uint64_t arg
     result = network_call(guest, number, args);
     if (result != XJ_UNHANDLED)
         return result;
+    result = thread_call(guest, number, args);
+    if (result != XJ_UNHANDLED)
+        return result;
     switch (number) {
     case XJ_RTLD_FINI:
-        return rtld_finish(guest);
+        return guest->active_thread ? -EINVAL : rtld_finish(guest);
     case 60:
     case 231:
         guest_exit(guest, (int)args[0]);

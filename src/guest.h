@@ -10,11 +10,15 @@ struct Machine;
 struct gui;
 struct file_view;
 struct rtld;
+struct guest_thread;
+struct tls_destructor;
 
 enum {
     XJ_PAGE = 4096,
     XJ_IMAGE_LIMIT = 128 * 1024 * 1024,
     XJ_VECTOR_LIMIT = 4096,
+    XJ_CALL_STACK_SIZE = 128 * 1024,
+    XJ_THREAD_LIMIT = 64,
 };
 
 #define XJ_ADDRESS_LIMIT UINT64_C(0x800000000000)
@@ -39,6 +43,11 @@ struct guest {
     uint64_t env_vector;
     uint64_t function_stack;
     unsigned call_depth;
+    struct guest_thread *active_thread;
+    struct guest_thread *threads[XJ_THREAD_LIMIT];
+    struct tls_destructor *destructors;
+    size_t destructor_count;
+    uint64_t thread_serial;
     struct file_view *views;
     struct fd_entry fds[XJ_FDS];
     char cwd[XJ_PATH];
@@ -65,6 +74,11 @@ int64_t memory_call(struct guest *, uint64_t, const uint64_t[6]);
 int64_t process_call(struct guest *, uint64_t, const uint64_t[6]);
 int64_t network_call(struct guest *, uint64_t, const uint64_t[6]);
 int resolve_name(char *, char *, size_t);
+int64_t thread_call(struct guest *, uint64_t, const uint64_t[6]);
+void threads_run(struct guest *);
+void threads_close(struct guest *);
+void thread_destruct(struct guest *);
+bool thread_resources(const struct guest *);
 int64_t guest_call(struct guest *, uint64_t, const uint64_t[6]);
 _Noreturn void guest_exit(struct guest *guest, int status);
 

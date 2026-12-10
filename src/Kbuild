@@ -1,17 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 always-y := xj380 xj380-gui
 ccflags-y += $(GUI_CFLAGS)
-xj380_objects := main.o launch.o guest.o elf.o rtld.o syscall.o volume.o files.o memory.o xapi_file.o gui.o system.o process.o network.o bundle.o
+xj380_objects := main.o launch.o guest.o elf.o rtld.o syscall.o volume.o files.o memory.o xapi_file.o gui.o system.o process.o network.o threads.o bundle.o
 asflags-y += -Wa,-I$(VPATH)/bundle -Wa,-I$(obj)
-$(obj)/bundle.o: $(addprefix $(VPATH)/bundle/,fmanager.elf shell.elf fm_bg.png folder.png terminal.png) $(obj)/libxapi.so.1
+$(obj)/bundle.o: $(addprefix $(VPATH)/bundle/,fmanager.elf shell.elf fm_bg.png folder.png terminal.png) $(obj)/libxapi.so.1 $(obj)/libnative-runtime.so.1
 
 CFLAGS_xapi_runtime.o += -ffreestanding -fPIC -fno-stack-protector -fcf-protection=none
 CFLAGS_xapi_format.o += -ffreestanding -fPIC -fno-stack-protector -fcf-protection=none
-targets += libxapi.so.1
+targets += libxapi.so.1 libnative-runtime.so.1
 quiet_cmd_xapi_link = LD      $@
-      cmd_xapi_link = $(CC) -nostdlib -shared -Wl,-soname,libxapi.so.1,--hash-style=both,--build-id=none,-z,separate-code,-z,noexecstack,-z,relro,-z,now,-z,defs -o $@ $(real-prereqs)
+      cmd_xapi_link = $(CC) -nostdlib -shared -Wl,-soname,$(@F),--hash-style=both,--build-id=none,-z,separate-code,-z,noexecstack,-z,relro,-z,now,-z,defs -o $@ $(real-prereqs)
 
 $(obj)/libxapi.so.1: $(addprefix $(obj)/,xapi_runtime.o xapi_format.o native_abi.o) FORCE
+	$(call if_changed,xapi_link)
+
+$(obj)/libnative-runtime.so.1: $(obj)/native_runtime.o FORCE
 	$(call if_changed,xapi_link)
 
 quiet_cmd_xj_link = LD      $@

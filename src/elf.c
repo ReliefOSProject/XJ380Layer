@@ -77,6 +77,30 @@ static int read_notes(const void *image, size_t size, const Elf64_Phdr *notes, u
     return 0;
 }
 
+static int tls_segment(const Elf64_Phdr *tls, const Elf64_Phdr *program, size_t count,
+                       struct elf_object *obj)
+{
+    uint64_t alignment = tls->p_align ? tls->p_align : 1;
+    if (obj->tls_align || alignment > 2 * 1024 * 1024 || (alignment & (alignment - 1)) ||
+        tls->p_vaddr % alignment || tls->p_memsz > 1024 * 1024 || tls->p_filesz > tls->p_memsz)
+        return -ENOEXEC;
+    for (size_t i = 0; i < count; i++) {
+        const Elf64_Phdr *load = &program[i];
+        if (load->p_type != PT_LOAD || !(load->p_flags & PF_R) || tls->p_vaddr < load->p_vaddr)
+            continue;
+        uint64_t offset = tls->p_vaddr - load->p_vaddr;
+        if (offset <= load->p_filesz && tls->p_filesz <= load->p_filesz - offset &&
+            load->p_offset + offset == tls->p_offset) {
+            obj->tls_addr = tls->p_vaddr;
+            obj->tls_files = tls->p_filesz;
+            obj->tls_size = tls->p_memsz;
+            obj->tls_align = alignment;
+            return 0;
+        }
+    }
+    return -ENOEXEC;
+}
+
 static int image_layout(const void *image, size_t size, const Elf64_Ehdr *elf,
                         const Elf64_Phdr *program, bool library, struct elf_object *obj)
 {
@@ -97,6 +121,10 @@ static int image_layout(const void *image, size_t size, const Elf64_Ehdr *elf,
             interpreter = true;
         } else if (segment->p_type == PT_NOTE) {
             int error = read_notes(image, size, segment, &obj->abi);
+            if (error)
+                return error;
+        } else if (segment->p_type == PT_TLS) {
+            int error = tls_segment(segment, program, elf->e_phnum, obj);
             if (error)
                 return error;
         } else if (segment->p_type == PT_DYNAMIC || segment->p_type == PT_GNU_RELRO) {
@@ -131,7 +159,7 @@ static int image_layout(const void *image, size_t size, const Elf64_Ehdr *elf,
         return -ENOEXEC;
     if ((interpreter || library) && (!obj->abi || !obj->dynamic_size))
         return -ENOEXEC;
-    if (obj->abi > 1)
+    if (obj->abi > 3 || (obj->tls_align && (obj->abi < 2 || (!library && !interpreter))))
         return -ENOTSUP;
     if (!entry_valid || obj->first >= obj->last ||
         obj->last - obj->first > (library || interpreter ? DSO_SPAN : IMAGE_SPAN) ||
