@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "elf.h"
 #include "gui.h"
+#include "clipboard.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -225,6 +226,7 @@ static int run_cpu(struct guest *guest)
         }
         case 2:
             gui_close(guest, 0);
+            clipboard_close(guest, false);
             xapi_files_reset(guest);
             files_close(guest, true);
             threads_close(guest);
@@ -291,6 +293,7 @@ int guest_execute(const void *image, size_t size, char *const argv[], char *cons
     }
 out:
     gui_close(guest, 0);
+    clipboard_close(guest, false);
     rtld_close(guest);
     xapi_files_reset(guest);
     files_close(guest, false);

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "elf.h"
 #include "gui.h"
+#include "clipboard.h"
 
 #include <errno.h>
 #include <inttypes.h>
@@ -41,6 +42,8 @@ static int64_t dispatch(struct guest *guest, uint64_t number, const uint64_t arg
     if (result != XJ_UNHANDLED)
         return result;
     switch (number) {
+    case 7492:
+        return clipboard_call(guest, args);
     case XJ_RTLD_FINI:
         return guest->active_thread ? -EINVAL : rtld_finish(guest);
     case 60:

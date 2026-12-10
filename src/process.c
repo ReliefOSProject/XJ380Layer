@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "guest.h"
 #include "gui.h"
+#include "clipboard.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -77,6 +78,7 @@ static int64_t fork_guest(struct guest *guest)
     int saved = errno;
     if (!child) {
         gui_close(guest, 1);
+        clipboard_close(guest, true);
         memset(guest->children, 0, sizeof(guest->children));
         guest->parent_pid = parent;
     } else if (child > 0) {

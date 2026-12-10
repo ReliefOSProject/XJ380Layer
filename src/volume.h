@@ -44,7 +44,11 @@ ssize_t volume_read(struct volume *, int64_t id, void *data, size_t length, int6
 ssize_t volume_write(struct volume *, int64_t id, const void *data, size_t length, int64_t *offset, bool append);
 int volume_image(struct volume *, const char *path, void **image, size_t *size);
 int volume_replace(struct volume *, const char *path, const void *data, size_t size, unsigned mode);
-int volume_clipboard(struct volume *, char **text, size_t *size);
-int volume_set_clipboard(struct volume *, const char *text, size_t size);
+int volume_clipboard(struct volume *, void **data, size_t *size, uint64_t *revision);
+int64_t volume_set_clipboard(struct volume *, const void *data, size_t size);
+int volume_clear_clipboard(struct volume *, uint64_t revision);
+int volume_clipboard_claim(struct volume *, uint64_t revision);
+int volume_clipboard_consume(struct volume *, uint64_t revision);
+void volume_clipboard_release(struct volume *, uint64_t revision);
 
 #endif

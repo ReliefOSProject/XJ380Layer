@@ -12,6 +12,7 @@ struct file_view;
 struct rtld;
 struct guest_thread;
 struct tls_destructor;
+struct paste;
 
 enum {
     XJ_PAGE = 4096,
@@ -48,6 +49,8 @@ struct guest {
     struct tls_destructor *destructors;
     size_t destructor_count;
     uint64_t thread_serial;
+    struct paste *pastes;
+    uint64_t paste_serial;
     struct file_view *views;
     struct fd_entry fds[XJ_FDS];
     char cwd[XJ_PATH];

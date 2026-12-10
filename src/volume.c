@@ -213,7 +213,7 @@ int volume_open(struct volume *volume)
     }
     close(parent);
 
-    struct flock lock = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
+    struct flock lock = {.l_type = F_WRLCK, .l_whence = SEEK_SET, .l_len = 1};
     bool exclusive = false;
     if (!error) {
         exclusive = fcntl(volume->lock, F_SETLK, &lock) == 0;
@@ -253,6 +253,8 @@ int volume_open(struct volume *volume)
             error = -errno;
     }
     if (!error)
+        error = exec_sql(volume, "CREATE TABLE IF NOT EXISTS clipboard_moves (revision INTEGER PRIMARY KEY);");
+    if (!error)
         error = seed_bundle(volume);
     if (error)
         volume_close(volume);
@@ -279,7 +281,7 @@ int volume_disconnect(struct volume *volume)
 int volume_reconnect(struct volume *volume, bool fork_child)
 {
     if (fork_child) {
-        struct flock lock = {.l_type = F_RDLCK, .l_whence = SEEK_SET};
+        struct flock lock = {.l_type = F_RDLCK, .l_whence = SEEK_SET, .l_len = 1};
         int result;
         do {
             result = fcntl(volume->lock, F_SETLKW, &lock);
@@ -724,38 +726,122 @@ int volume_replace(struct volume *volume, const char *path, const void *data, si
     return transaction_end(volume, error);
 }
 
-int volume_clipboard(struct volume *volume, char **text, size_t *size)
+int volume_clipboard(struct volume *volume, void **data, size_t *size, uint64_t *revision)
 {
     sqlite3_stmt *stmt;
-    int error = prepare(volume, &stmt, "SELECT text FROM clipboard WHERE id=1");
+    int error = prepare(volume, &stmt, "SELECT id,text FROM clipboard WHERE id>0 LIMIT 1");
     if (error)
         return error;
     int rc = sqlite3_step(stmt);
-    if (rc == SQLITE_ROW || rc == SQLITE_DONE) {
-        *size = rc == SQLITE_ROW ? (size_t)sqlite3_column_bytes(stmt, 0) : 0;
-        *text = malloc(*size + 1);
-        if (!*text) {
+    if (rc == SQLITE_ROW) {
+        *size = (size_t)sqlite3_column_bytes(stmt, 1);
+        *revision = sqlite3_column_int64(stmt, 0);
+        *data = malloc(*size ? *size : 1);
+        if (!*data) {
             error = -ENOMEM;
-        } else {
-            if (*size)
-                memcpy(*text, sqlite3_column_blob(stmt, 0), *size);
-            (*text)[*size] = 0;
+        } else if (*size) {
+            memcpy(*data, sqlite3_column_blob(stmt, 1), *size);
         }
     } else {
-        error = sql_error(rc);
+        error = rc == SQLITE_DONE ? -ENODATA : sql_error(rc);
     }
     sqlite3_finalize(stmt);
     return error;
 }
 
-int volume_set_clipboard(struct volume *volume, const char *text, size_t size)
+int64_t volume_set_clipboard(struct volume *volume, const void *data, size_t size)
 {
-    if (size > 1048576)
+    if (size > 65 * 1024 * 1024)
         return -EFBIG;
-    sqlite3_stmt *stmt;
-    int error = prepare(volume, &stmt, "INSERT OR REPLACE INTO clipboard VALUES(1,?)");
+    int error = exec_sql(volume, "BEGIN IMMEDIATE");
     if (error)
         return error;
-    sqlite3_bind_blob(stmt, 1, text, (int)size, SQLITE_STATIC);
-    return finish(stmt);
+    sqlite3_stmt *stmt;
+    int64_t revision = 0;
+    error = prepare(volume, &stmt, "SELECT COALESCE(MAX(abs(id)),0)+1 FROM clipboard");
+    if (!error) {
+        int result = sqlite3_step(stmt);
+        if (result == SQLITE_ROW)
+            revision = sqlite3_column_int64(stmt, 0);
+        else
+            error = sql_error(result);
+        sqlite3_finalize(stmt);
+        if (!error && (revision <= 0 || revision == INT64_MAX))
+            error = -EOVERFLOW;
+    }
+    if (!error)
+        error = exec_sql(volume, "DELETE FROM clipboard");
+    if (!error)
+        error = prepare(volume, &stmt, "INSERT INTO clipboard VALUES(?,?)");
+    if (!error) {
+        sqlite3_bind_int64(stmt, 1, revision);
+        sqlite3_bind_blob(stmt, 2, data, (int)size, SQLITE_STATIC);
+        error = finish(stmt);
+    }
+    error = transaction_end(volume, error);
+    return error ? error : revision;
+}
+
+int volume_clear_clipboard(struct volume *volume, uint64_t revision)
+{
+    sqlite3_stmt *stmt;
+    int error = prepare(volume, &stmt, "UPDATE clipboard SET id=-id,text=X'' WHERE id=?");
+    if (error)
+        return error;
+    sqlite3_bind_int64(stmt, 1, revision);
+    error = finish(stmt);
+    return error ? error : sqlite3_changes(volume->db) == 1 ? 0 : -ESTALE;
+}
+
+static int clipboard_lock(struct volume *volume, uint64_t revision, short type)
+{
+    if (!revision || revision >= INT64_MAX)
+        return -EINVAL;
+    // Byte zero protects volume initialization. Revisions use individual locks.
+    struct flock lock = {.l_type = type, .l_whence = SEEK_SET, .l_start = revision, .l_len = 1};
+    if (fcntl(volume->lock, F_SETLK, &lock) == 0)
+        return 0;
+    return errno == EACCES || errno == EAGAIN ? -EBUSY : -errno;
+}
+
+int volume_clipboard_claim(struct volume *volume, uint64_t revision)
+{
+    int error = clipboard_lock(volume, revision, F_WRLCK);
+    if (error)
+        return error;
+    sqlite3_stmt *stmt;
+    error = prepare(volume, &stmt, "SELECT 1 FROM clipboard_moves WHERE revision=?");
+    if (!error) {
+        sqlite3_bind_int64(stmt, 1, revision);
+        int rc = sqlite3_step(stmt);
+        error = rc == SQLITE_ROW ? -EBUSY : sql_error(rc);
+        sqlite3_finalize(stmt);
+    }
+    if (error)
+        volume_clipboard_release(volume, revision);
+    return error;
+}
+
+int volume_clipboard_consume(struct volume *volume, uint64_t revision)
+{
+    int error = exec_sql(volume, "BEGIN IMMEDIATE");
+    if (error)
+        return error;
+    sqlite3_stmt *stmt;
+    error = prepare(volume, &stmt, "INSERT INTO clipboard_moves VALUES(?)");
+    if (!error) {
+        sqlite3_bind_int64(stmt, 1, revision);
+        error = finish(stmt);
+    }
+    if (!error) {
+        error = volume_clear_clipboard(volume, revision);
+        if (error == -ESTALE)
+            error = 0;
+    }
+    return transaction_end(volume, error);
+}
+
+void volume_clipboard_release(struct volume *volume, uint64_t revision)
+{
+    clipboard_lock(volume, revision, F_UNLCK);
 }

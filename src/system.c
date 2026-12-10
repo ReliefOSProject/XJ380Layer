@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "guest.h"
+#include "gui.h"
 
 #include <errno.h>
 #include <poll.h>
@@ -191,6 +192,8 @@ int64_t system_call(struct guest *guest, uint64_t number, const uint64_t a[6])
         return console_input(guest, a[0], 1024, true);
     case 7430: {
         struct timespec duration = {.tv_sec = (time_t)(a[0] / 1000), .tv_nsec = (long)(a[0] % 1000) * 1000000};
+        if (guest->gui && !guest->call_depth && !guest->active_thread)
+            gui_poll(guest);
         if (guest->gui && duration.tv_sec > 0) {
             duration.tv_sec = 0;
             duration.tv_nsec = 16000000;

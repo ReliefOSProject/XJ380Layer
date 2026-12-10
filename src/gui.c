@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "guest.h"
 #include "gui.h"
+#include "clipboard.h"
 
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
@@ -28,12 +29,16 @@ enum {
     RETURN_TEXT_LIMIT = 256,
 };
 
+enum { TEXT_READ_ONLY = 1, TEXT_PASSWORD = 2 };
+
 #define PAINT_TAG UINT64_C(0x7ffe000000000000)
 
 struct control {
     uint64_t id, native;
     int type, x, y, width, height, value, extent;
     char text[RETURN_TEXT_LIMIT];
+    size_t anchor, cursor;
+    unsigned edit_flags;
 };
 
 struct menu_item {
@@ -55,12 +60,21 @@ struct window {
     struct control controls[CONTROL_LIMIT];
     struct control *pending_controls;
     uint64_t focused;
+    unsigned clip_profile, clip_formats;
+    int64_t queued_paste;
+    uint64_t paste_control;
 };
 
 struct gui {
     Display *display;
     XIM input;
     Atom remove, utf8, wm_name;
+    Atom clipboard, targets, selection_data, selection_target;
+    Window selection;
+    char *selection_text;
+    size_t selection_size;
+    uint64_t selection_window, selection_control;
+    time_t selection_until;
     uint64_t serial;
     struct window *windows[WINDOW_LIMIT];
 };
@@ -134,10 +148,39 @@ static void draw_control(cairo_t *cr, const struct control *control, bool focus)
         cairo_fill(cr);
     } else {
         const char *label = control->type == 2 ? (control->value ? "On" : "Off") : control->text;
+        char mask[RETURN_TEXT_LIMIT];
+        int anchor = control->anchor, cursor = control->cursor;
+        if (control->type == 3 && (control->edit_flags & TEXT_PASSWORD)) {
+            size_t length = g_utf8_strlen(label, -1);
+            memset(mask, '*', length);
+            mask[length] = 0;
+            anchor = g_utf8_strlen(label, anchor);
+            cursor = g_utf8_strlen(label, cursor);
+            label = mask;
+        }
         cairo_save(cr);
         cairo_rectangle(cr, x + 4, y + 1, width - 8, height - 2);
         cairo_clip(cr);
-        draw_text(cr, label, x + 6, y + (height > 16 ? (height - 16) / 2 : 0), 13, 0x182330);
+        int left = x + 6, top = y + (height > 16 ? (height - 16) / 2 : 0);
+        PangoLayout *layout = text_layout(cr, label, 13, 0);
+        if (control->type == 3 && focus) {
+            PangoRectangle start, end;
+            pango_layout_get_cursor_pos(layout, anchor, &start, NULL);
+            pango_layout_get_cursor_pos(layout, cursor, &end, NULL);
+            int caret = PANGO_PIXELS(end.x), bound = PANGO_PIXELS(start.x);
+            if (caret > width - 14)
+                left -= caret - width + 14;
+            color(cr, 0xb8d9f4, false);
+            cairo_rectangle(cr, left + fmin(caret, bound), top, abs(caret - bound), 16);
+            cairo_fill(cr);
+            color(cr, 0x3b80c3, false);
+            cairo_rectangle(cr, left + caret, top, 1, 16);
+            cairo_fill(cr);
+        }
+        color(cr, 0x182330, false);
+        cairo_move_to(cr, left, top);
+        pango_cairo_show_layout(cr, layout);
+        g_object_unref(layout);
         cairo_restore(cr);
     }
 }
@@ -176,8 +219,11 @@ static void clear_menu(struct window *window)
     window->menu_open = false;
 }
 
-static void destroy_window(struct gui *gui, struct window *window)
+static void destroy_window(struct guest *guest, struct gui *gui, struct window *window)
 {
+    clipboard_cancel_window(guest, window->handle);
+    if (gui->selection_window == window->handle)
+        gui->selection_window = 0;
     for (size_t i = 0; i < WINDOW_LIMIT; i++) {
         if (gui->windows[i] == window)
             gui->windows[i] = NULL;
@@ -207,10 +253,11 @@ void gui_close(struct guest *guest, int fork_child)
     }
     for (size_t i = 0; i < WINDOW_LIMIT; i++)
         if (gui->windows[i])
-            destroy_window(gui, gui->windows[i]);
+            destroy_window(guest, gui, gui->windows[i]);
     if (gui->input)
         XCloseIM(gui->input);
     XCloseDisplay(gui->display);
+    free(gui->selection_text);
     free(gui);
 }
 
@@ -232,6 +279,53 @@ static int connect_display(struct guest *guest)
     gui->input = XOpenIM(gui->display, NULL, NULL, NULL);
     guest->gui = gui;
     return 0;
+}
+
+static int clipboard_window(struct guest *guest)
+{
+    int error = connect_display(guest);
+    if (error)
+        return error;
+    struct gui *gui = guest->gui;
+    if (!gui->selection) {
+        gui->selection = XCreateSimpleWindow(gui->display, DefaultRootWindow(gui->display),
+                                             0, 0, 1, 1, 0, 0, 0);
+        gui->clipboard = XInternAtom(gui->display, "CLIPBOARD", False);
+        gui->targets = XInternAtom(gui->display, "TARGETS", False);
+        gui->selection_data = XInternAtom(gui->display, "XJ380LAYER_SELECTION", False);
+    }
+    return 0;
+}
+
+int gui_clipboard_offer(struct guest *guest, const char *text, size_t size)
+{
+    int error = clipboard_window(guest);
+    if (error)
+        return error;
+    struct gui *gui = guest->gui;
+    char *copy = malloc(size + 1);
+    if (!copy)
+        return -ENOMEM;
+    memcpy(copy, text, size);
+    copy[size] = 0;
+    free(gui->selection_text);
+    gui->selection_text = copy;
+    gui->selection_size = size;
+    XSetSelectionOwner(gui->display, gui->clipboard, gui->selection, CurrentTime);
+    XFlush(gui->display);
+    return 0;
+}
+
+void gui_clipboard_clear(struct guest *guest)
+{
+    struct gui *gui = guest->gui;
+    if (!gui || !gui->selection_text)
+        return;
+    if (XGetSelectionOwner(gui->display, gui->clipboard) == gui->selection)
+        XSetSelectionOwner(gui->display, gui->clipboard, None, CurrentTime);
+    free(gui->selection_text);
+    gui->selection_text = NULL;
+    XFlush(gui->display);
 }
 
 static void title_window(struct gui *gui, struct window *window, const char *title)
@@ -283,7 +377,7 @@ static int open_window(struct guest *guest, uint64_t out, uint64_t request)
         DefaultVisual(display, screen), args.width, args.height);
     gui->windows[index] = window;
     if (cairo_surface_status(window->pixels) || cairo_surface_status(window->output)) {
-        destroy_window(gui, window);
+        destroy_window(guest, gui, window);
         return -ENOMEM;
     }
 
@@ -314,7 +408,7 @@ static int open_window(struct guest *guest, uint64_t out, uint64_t request)
     cairo_destroy(cr);
     error = guest_write(guest, out, &window->handle, 8);
     if (error) {
-        destroy_window(gui, window);
+        destroy_window(guest, gui, window);
         return error;
     }
     XMapWindow(display, window->object);
@@ -326,6 +420,140 @@ static void deliver(struct guest *guest, struct window *window, uint64_t type, u
 {
     if (window->callback)
         guest_call(guest, window->callback, (const uint64_t[]){type, hi, lo, 0, 0, 0});
+}
+
+static struct control *find_control(struct window *, uint64_t id, bool native);
+static int64_t apply_paste(struct guest *, struct window *, struct control *, uint64_t id);
+
+static unsigned paste_formats(struct window *window, uint64_t control)
+{
+    return control && find_control(window, control, true) ? 1U : window->clip_formats;
+}
+
+static int64_t queue_paste(struct guest *guest, struct window *window, uint64_t control)
+{
+    if (!control)
+        control = window->focused;
+    struct control *native = control ? find_control(window, control, true) : NULL;
+    unsigned formats = paste_formats(window, control);
+    if (!formats)
+        return control ? -ENOENT : -EOPNOTSUPP;
+    if (!native && !window->callback)
+        return -ENOTCONN;
+    if (native && (native->edit_flags & TEXT_READ_ONLY))
+        return -EROFS;
+    struct gui *gui = guest->gui;
+    if ((!native && window->queued_paste) || gui->selection_window == window->handle)
+        return -EBUSY;
+
+    if (guest->options->host_clipboard && (formats & 1) && !window->queued_paste &&
+        !gui->selection_window &&
+        !clipboard_window(guest)) {
+        Window owner = XGetSelectionOwner(gui->display, gui->clipboard);
+        if (owner && owner != gui->selection) {
+            gui->selection_window = window->handle;
+            gui->selection_control = control;
+            gui->selection_target = gui->utf8;
+            gui->selection_until = time(NULL) + 2;
+            XConvertSelection(gui->display, gui->clipboard, gui->selection_target,
+                              gui->selection_data, gui->selection, CurrentTime);
+            XFlush(gui->display);
+            return 0;
+        }
+    }
+    int64_t request = clipboard_request(guest, window->handle, control, formats);
+    if (request > 0) {
+        if (native)
+            return apply_paste(guest, window, native, request);
+        window->queued_paste = request;
+        window->paste_control = control;
+    }
+    return request;
+}
+
+static void selection_reply(struct gui *gui, const XSelectionRequestEvent *request)
+{
+    XEvent response = {0};
+    response.xselection = (XSelectionEvent){.type = SelectionNotify, .display = gui->display,
+        .requestor = request->requestor, .selection = request->selection,
+        .target = request->target, .time = request->time};
+    Atom property = request->property != None ? request->property : request->target;
+    if (request->selection == gui->clipboard && gui->selection_text) {
+        if (request->target == gui->targets) {
+            Atom supported[] = {gui->targets, gui->utf8, XA_STRING};
+            XChangeProperty(gui->display, request->requestor, property, XA_ATOM, 32,
+                            PropModeReplace, (const unsigned char *)supported, 3);
+            response.xselection.property = property;
+        } else if (request->target == gui->utf8 || request->target == XA_STRING) {
+            size_t length = gui->selection_size;
+            char *converted = NULL;
+            const char *text = gui->selection_text;
+            if (request->target == XA_STRING) {
+                converted = g_convert(text, length, "ISO-8859-1", "UTF-8", NULL, &length, NULL);
+                text = converted;
+            }
+            long limit = XExtendedMaxRequestSize(gui->display);
+            if (!limit)
+                limit = XMaxRequestSize(gui->display);
+            if (text && length <= (size_t)(limit - 16) * 4) {
+                XChangeProperty(gui->display, request->requestor, property, request->target, 8,
+                                PropModeReplace, (const unsigned char *)text, length);
+                response.xselection.property = property;
+            }
+            g_free(converted);
+        }
+    }
+    XSendEvent(gui->display, request->requestor, False, 0, &response);
+    XFlush(gui->display);
+}
+
+static void complete_selection(struct guest *guest, const char *text, size_t size)
+{
+    struct gui *gui = guest->gui;
+    struct window *window = by_handle(gui, gui->selection_window);
+    uint64_t control = gui->selection_control;
+    gui->selection_window = 0;
+    if (!window)
+        return;
+    int64_t request = text ? clipboard_text_request(guest, window->handle, control, text, size)
+        : clipboard_request(guest, window->handle, control, paste_formats(window, control));
+    if (request > 0) {
+        window->queued_paste = request;
+        window->paste_control = control;
+    }
+}
+
+static void selection_received(struct guest *guest, const XSelectionEvent *event)
+{
+    struct gui *gui = guest->gui;
+    if (!gui->selection_window || event->requestor != gui->selection ||
+        event->selection != gui->clipboard || event->target != gui->selection_target)
+        return;
+    if (event->property == None && gui->selection_target == gui->utf8) {
+        gui->selection_target = XA_STRING;
+        XConvertSelection(gui->display, gui->clipboard, XA_STRING, gui->selection_data,
+                          gui->selection, CurrentTime);
+        XFlush(gui->display);
+        return;
+    }
+    unsigned char *data = NULL;
+    Atom type;
+    int format;
+    unsigned long count, remaining;
+    bool received = event->property == gui->selection_data &&
+        XGetWindowProperty(gui->display, gui->selection, event->property, 0, CLIP_TEXT_LIMIT / 4,
+                           True, AnyPropertyType, &type, &format, &count, &remaining, &data) == Success &&
+        !remaining && format == 8 && (type == gui->utf8 || type == XA_STRING);
+    if (received && type == XA_STRING) {
+        size_t length;
+        char *utf8 = g_convert((const char *)data, count, "UTF-8", "ISO-8859-1", NULL, &length, NULL);
+        complete_selection(guest, utf8, utf8 ? length : 0);
+        g_free(utf8);
+    } else {
+        complete_selection(guest, received ? (const char *)data : NULL, received ? count : 0);
+    }
+    if (data)
+        XFree(data);
 }
 
 static void pointer_event(struct guest *guest, struct window *window, int type, int x, int y)
@@ -370,6 +598,64 @@ static struct control *find_control(struct window *window, uint64_t id, bool nat
     return NULL;
 }
 
+static int edit_text(struct control *control, const char *text, size_t bytes)
+{
+    size_t length = strlen(control->text);
+    size_t first = control->anchor < control->cursor ? control->anchor : control->cursor;
+    size_t end = control->anchor > control->cursor ? control->anchor : control->cursor;
+    if (control->edit_flags & TEXT_READ_ONLY)
+        return -EROFS;
+    if (end > length || bytes >= sizeof(control->text) - length + end - first)
+        return -ENOSPC;
+    memmove(control->text + first + bytes, control->text + end, length - end + 1);
+    memcpy(control->text + first, text, bytes);
+    control->anchor = control->cursor = first + bytes;
+    return 0;
+}
+
+static int paste_text(struct control *control, const char *text, size_t length)
+{
+    char normalized[RETURN_TEXT_LIMIT];
+    size_t used = 0;
+    for (size_t i = 0; i < length; i++) {
+        unsigned char ch = text[i];
+        if (ch == '\r' || ch == '\n' || ch == '\t') {
+            if (ch == '\r' && i + 1 < length && text[i + 1] == '\n')
+                i++;
+            ch = ' ';
+        } else if (ch < 32 || ch == 127) {
+            return -EINVAL;
+        }
+        if (used == sizeof(normalized))
+            return -ENOSPC;
+        normalized[used++] = ch;
+    }
+    return edit_text(control, normalized, used);
+}
+
+static int64_t apply_paste(struct guest *guest, struct window *window, struct control *control, uint64_t id)
+{
+    const char *text;
+    int64_t result = clipboard_read_value(guest, id, CLIP_TEXT, &text);
+    if (result >= 0)
+        result = paste_text(control, text, result);
+    if (!result)
+        present(guest->gui, window);
+    clipboard_call(guest, (const uint64_t[6]){3, id});
+    return result;
+}
+
+static void deliver_paste(struct guest *guest, struct window *window)
+{
+    uint64_t id = window->queued_paste, control_id = window->paste_control;
+    window->queued_paste = 0;
+    struct control *control = control_id ? find_control(window, control_id, true) : NULL;
+    if (control)
+        apply_paste(guest, window, control, id);
+    else
+        deliver(guest, window, 19, id, control_id);
+}
+
 static void on_key(struct guest *guest, struct window *window, XKeyEvent *event)
 {
     KeySym key = NoSymbol;
@@ -383,6 +669,38 @@ static void on_key(struct guest *guest, struct window *window, XKeyEvent *event)
     } else {
         count = XLookupString(event, text, sizeof(text), &key, NULL);
     }
+    struct control *focus = window->focused ? find_control(window, window->focused, true) : NULL;
+    bool ctrl = (event->state & ControlMask) != 0, shift = (event->state & ShiftMask) != 0;
+    if (event->type == KeyPress && ctrl && (focus || window->clip_profile) &&
+        shift == (!focus && window->clip_profile == 2)) {
+        KeySym lower, upper;
+        XConvertCase(key, &lower, &upper);
+        if (lower == XK_v) {
+            queue_paste(guest, window, focus ? focus->native : 0);
+            return;
+        }
+        if (!focus && (lower == XK_c || lower == XK_x || lower == XK_a)) {
+            uint64_t op = lower == XK_c ? 1 : lower == XK_x ? 2 : 3;
+            int64_t id = clipboard_edit_request(guest, window->handle, 0);
+            if (id > 0)
+                deliver(guest, window, 18, op, id);
+            return;
+        }
+        if (focus && (lower == XK_a || lower == XK_c || lower == XK_x)) {
+            if (lower == XK_a) {
+                focus->anchor = 0;
+                focus->cursor = strlen(focus->text);
+            } else if (!(focus->edit_flags & TEXT_PASSWORD) &&
+                       (lower == XK_c || !(focus->edit_flags & TEXT_READ_ONLY))) {
+                size_t start = focus->anchor < focus->cursor ? focus->anchor : focus->cursor;
+                size_t length = focus->anchor > focus->cursor ? focus->anchor - start : focus->cursor - start;
+                if (length && clipboard_set_text(guest, focus->text + start, length) > 0 && lower == XK_x)
+                    edit_text(focus, "", 0);
+            }
+            present(guest->gui, window);
+            return;
+        }
+    }
     unsigned special = special_key(key);
     uint64_t handle = window->handle;
     if (special)
@@ -393,16 +711,18 @@ static void on_key(struct guest *guest, struct window *window, XKeyEvent *event)
     if (!by_handle(guest->gui, handle))
         return;
     int control_key = special == 131 ? '\n' : special == 129 ? '\b' : special == 130 ? '\t' : 0;
-    struct control *focus = window->focused ? find_control(window, window->focused, true) : NULL;
+    focus = window->focused ? find_control(window, window->focused, true) : NULL;
     if (focus) {
-        size_t length = strlen(focus->text);
-        if (control_key == '\b' && length) {
-            char *prev = g_utf8_find_prev_char(focus->text, focus->text + length);
-            if (prev)
-                *prev = 0;
-        } else if (!control_key && count > 0 && length + (size_t)count < sizeof(focus->text)) {
-            memcpy(focus->text + length, text, count);
-            focus->text[length + count] = 0;
+        if (control_key == '\b' && (focus->anchor || focus->cursor) &&
+            !(focus->edit_flags & TEXT_READ_ONLY)) {
+            if (focus->anchor == focus->cursor) {
+                char *previous = g_utf8_find_prev_char(focus->text, focus->text + focus->cursor);
+                if (previous)
+                    focus->anchor = previous - focus->text;
+            }
+            edit_text(focus, "", 0);
+        } else if (!control_key && !ctrl && count > 0 && g_utf8_validate(text, count, NULL)) {
+            edit_text(focus, text, count);
         }
         present(guest->gui, window);
     }
@@ -530,9 +850,31 @@ void gui_poll(struct guest *guest)
     struct gui *gui = guest->gui;
     if (!gui)
         return;
+    if (gui->selection_window && time(NULL) > gui->selection_until)
+        complete_selection(guest, NULL, 0);
+    for (size_t i = 0; i < WINDOW_LIMIT && guest->gui == gui; i++) {
+        struct window *window = gui->windows[i];
+        if (window && window->queued_paste)
+            deliver_paste(guest, window);
+    }
     for (int budget = 8; budget > 0 && guest->gui == gui && XPending(gui->display); budget--) {
         XEvent event;
         XNextEvent(gui->display, &event);
+        if (event.type == SelectionRequest) {
+            selection_reply(gui, &event.xselectionrequest);
+            continue;
+        }
+        if (event.type == SelectionNotify) {
+            selection_received(guest, &event.xselection);
+            continue;
+        }
+        if (event.type == SelectionClear && event.xselectionclear.selection == gui->clipboard) {
+            if (XGetSelectionOwner(gui->display, gui->clipboard) != gui->selection) {
+                free(gui->selection_text);
+                gui->selection_text = NULL;
+            }
+            continue;
+        }
         if (XFilterEvent(&event, None))
             continue;
         struct window *window = NULL;
@@ -584,7 +926,7 @@ void gui_poll(struct guest *guest)
                 if ((window->flags & 0x40) && window->callback) {
                     deliver(guest, window, 20, 0, 0);
                 } else {
-                    destroy_window(gui, window);
+                    destroy_window(guest, gui, window);
                     size_t remaining = 0;
                     for (size_t i = 0; i < WINDOW_LIMIT; i++)
                         remaining += gui->windows[i] != NULL;
@@ -1062,7 +1404,12 @@ static int64_t control_call(struct guest *guest, struct window *window, uint64_t
                 updated.width = (int32_t)a[3];
                 if (a[4])
                     error = guest_string(guest, a[4], updated.text, sizeof(updated.text));
-                window->focused = updated.native;
+                if (!error && !g_utf8_validate(updated.text, -1, NULL))
+                    error = -EINVAL;
+                if (!error) {
+                    updated.anchor = updated.cursor = strlen(updated.text);
+                    window->focused = updated.native;
+                }
             } else if (number == 7460) {
                 updated.type = 2;
                 updated.value = !!a[3];
@@ -1119,6 +1466,54 @@ static int set_icon(struct guest *guest, struct window *window, uint64_t address
     return 0;
 }
 
+static int64_t clipboard_window_call(struct guest *guest, const uint64_t a[6])
+{
+    struct window *window = by_handle(guest->gui, a[1]);
+    if (!window || window->handle != a[1])
+        return -ENOENT;
+    if (!a[0]) {
+        if ((a[2] != 1 && a[2] != 2) || !a[3] || (a[3] & ~UINT64_C(7)))
+            return -EINVAL;
+        window->clip_profile = a[2];
+        window->clip_formats = a[3];
+        return 0;
+    }
+    if (a[0] == 1)
+        return queue_paste(guest, window, a[2]);
+    if (a[0] > 3)
+        return -EINVAL;
+    struct control *control = a[2] ? find_control(window, a[2], true) : NULL;
+    if (!control)
+        return -ENOENT;
+    if (a[0] == 3) {
+        if (a[3] & ~(uint64_t)(TEXT_READ_ONLY | TEXT_PASSWORD))
+            return -EINVAL;
+        control->edit_flags = a[3];
+    } else {
+        struct {
+            uint32_t size, version;
+            uint64_t anchor, cursor;
+        } selection = {sizeof(selection), 1, control->anchor, control->cursor};
+        if (!a[4])
+            return guest_write(guest, a[3], &selection, sizeof(selection));
+        if (a[4] != 1)
+            return -EINVAL;
+        int error = guest_read(guest, &selection, a[3], sizeof(selection));
+        if (error)
+            return error;
+        size_t length = strlen(control->text);
+        if (selection.size != sizeof(selection) || selection.version != 1 ||
+            selection.anchor > length || selection.cursor > length ||
+            ((unsigned char)control->text[selection.anchor] & 0xc0) == 0x80 ||
+            ((unsigned char)control->text[selection.cursor] & 0xc0) == 0x80)
+            return -EINVAL;
+        control->anchor = selection.anchor;
+        control->cursor = selection.cursor;
+    }
+    present(guest->gui, window);
+    return 0;
+}
+
 int64_t gui_call(struct guest *guest, uint64_t number, const uint64_t a[6])
 {
     struct gui *gui = guest->gui;
@@ -1149,6 +1544,8 @@ int64_t gui_call(struct guest *guest, uint64_t number, const uint64_t a[6])
     }
     case 7463:
         return image_to_buffer(guest, a);
+    case 7493:
+        return clipboard_window_call(guest, a);
     case 7494:
         return paint_call(guest, a);
     case 7504:
@@ -1177,7 +1574,7 @@ int64_t gui_call(struct guest *guest, uint64_t number, const uint64_t a[6])
         return error;
     }
     case 7394:
-        destroy_window(gui, window);
+        destroy_window(guest, gui, window);
         return 0;
     case 7395:
         return set_icon(guest, window, a[1]);

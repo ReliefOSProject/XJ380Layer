@@ -23,7 +23,7 @@ quiet := $(if $(filter 1,$(V)),,quiet_)
 Q := $(if $(filter 1,$(V)),,@)
 export quiet Q
 
-.PHONY: all fetch fetch-check install check FORCE
+.PHONY: all fetch fetch-check install check check-gui FORCE
 all: $(blink_archive) $(output)/scripts/basic/fixdep
 	+$(Q)$(MAKE) --no-print-directory -rR -C '$(output)' \
 	    -f '$(project)/support/kbuild.mk' -f '$(kbuild)/scripts/Makefile.build' \
@@ -71,3 +71,6 @@ install: all
 check: all
 	$(Q)cd '$(project)/bundle' && sha256sum -c SHA256SUMS
 	$(Q)sh '$(project)/tests/static.sh' '$(output)' '$(CC)'
+
+check-gui: all
+	$(Q)xvfb-run -a sh '$(project)/tests/gui.sh' '$(output)' '$(CC)'
