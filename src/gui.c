@@ -1,0 +1,1219 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "guest.h"
+#include "gui.h"
+
+#include <X11/Xatom.h>
+#include <X11/Xlib.h>
+#include <X11/Xutil.h>
+#include <X11/keysym.h>
+#include <cairo/cairo-xlib.h>
+#include <errno.h>
+#include <gdk-pixbuf/gdk-pixbuf.h>
+#include <math.h>
+#include <pango/pangocairo.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+#include <unistd.h>
+
+enum {
+    WINDOW_LIMIT = 32,
+    MAX_WIDTH = 4096,
+    MAX_HEIGHT = 4096,
+    MENU_LIMIT = 32,
+    MENU_HEIGHT = 26,
+    MENU_WIDTH = 216,
+    CONTROL_LIMIT = 192,
+    RETURN_TEXT_LIMIT = 256,
+};
+
+#define PAINT_TAG UINT64_C(0x7ffe000000000000)
+
+struct control {
+    uint64_t id, native;
+    int type, x, y, width, height, value, extent;
+    char text[RETURN_TEXT_LIMIT];
+};
+
+struct menu_item {
+    uint64_t id;
+    char *label;
+};
+
+struct window {
+    uint64_t handle, callback, paint_handle, sequence;
+    Window object;
+    XIC input;
+    cairo_surface_t *pixels, *paint, *output;
+    int width, height;
+    unsigned flags;
+    bool timed, menu_open;
+    int menu_x, menu_y;
+    unsigned menu_count;
+    struct menu_item menu[MENU_LIMIT];
+    struct control controls[CONTROL_LIMIT];
+    struct control *pending_controls;
+    uint64_t focused;
+};
+
+struct gui {
+    Display *display;
+    XIM input;
+    Atom remove, utf8, wm_name;
+    uint64_t serial;
+    struct window *windows[WINDOW_LIMIT];
+};
+
+static struct window *by_handle(struct gui *gui, uint64_t handle)
+{
+    if (!gui || !handle)
+        return NULL;
+    for (size_t i = 0; i < WINDOW_LIMIT; i++) {
+        struct window *window = gui->windows[i];
+        if (window && (window->handle == handle || window->paint_handle == handle))
+            return window;
+    }
+    return NULL;
+}
+
+static void color(cairo_t *cr, uint32_t rgba, bool alpha)
+{
+    cairo_set_source_rgba(cr, ((rgba >> 16) & 255) / 255., ((rgba >> 8) & 255) / 255.,
+                         (rgba & 255) / 255., alpha ? (rgba >> 24) / 255. : 1.);
+}
+
+static PangoLayout *text_layout(cairo_t *cr, const char *text, int pixels, int font)
+{
+    PangoLayout *layout = pango_cairo_create_layout(cr);
+    PangoFontDescription *desc = pango_font_description_from_string(
+        font == 1 ? "monospace" : font == 3 ? "sans-serif bold" : font == 2 ? "sans-serif light" : "sans-serif");
+    if (pixels < 6)
+        pixels = 6;
+    if (pixels > 512)
+        pixels = 512;
+    pango_font_description_set_absolute_size(desc, pixels * PANGO_SCALE);
+    pango_layout_set_font_description(layout, desc);
+    char *valid = g_utf8_make_valid(text, -1);
+    pango_layout_set_text(layout, valid, -1);
+    g_free(valid);
+    pango_font_description_free(desc);
+    return layout;
+}
+
+static int draw_text(cairo_t *cr, const char *text, int x, int y, int size, uint32_t rgb)
+{
+    PangoLayout *layout = text_layout(cr, text, size, 0);
+    int width;
+    pango_layout_get_pixel_size(layout, &width, NULL);
+    cairo_move_to(cr, x, y);
+    color(cr, rgb, false);
+    pango_cairo_show_layout(cr, layout);
+    g_object_unref(layout);
+    return width;
+}
+
+static void draw_control(cairo_t *cr, const struct control *control, bool focus)
+{
+    int x = control->x, y = control->y, width = control->width, height = control->height;
+    color(cr, control->type == 3 ? 0xffffff : 0xe7e9ec, false);
+    cairo_rectangle(cr, x + .5, y + .5, width - 1, height - 1);
+    cairo_fill_preserve(cr);
+    color(cr, focus ? 0x3b80c3 : 0x9aa1a9, false);
+    cairo_set_line_width(cr, 1);
+    cairo_stroke(cr);
+    if (control->type == 4) {
+        int length = height > width ? height : width;
+        int max = length - control->extent;
+        int value = control->value < 0 ? 0 : control->value > max ? max : control->value;
+        color(cr, 0x86909d, false);
+        if (value >= 0 && height > width)
+            cairo_rectangle(cr, x, y + value, width, control->extent);
+        else if (value >= 0)
+            cairo_rectangle(cr, x + value, y, control->extent, height);
+        cairo_fill(cr);
+    } else {
+        const char *label = control->type == 2 ? (control->value ? "On" : "Off") : control->text;
+        cairo_save(cr);
+        cairo_rectangle(cr, x + 4, y + 1, width - 8, height - 2);
+        cairo_clip(cr);
+        draw_text(cr, label, x + 6, y + (height > 16 ? (height - 16) / 2 : 0), 13, 0x182330);
+        cairo_restore(cr);
+    }
+}
+
+static void present(struct gui *gui, struct window *window)
+{
+    cairo_t *cr = cairo_create(window->output);
+    cairo_set_source_surface(cr, window->pixels, 0, 0);
+    cairo_paint(cr);
+    for (size_t i = 0; i < CONTROL_LIMIT; i++) {
+        const struct control *control = &window->controls[i];
+        if (control->type)
+            draw_control(cr, control, control->native && control->native == window->focused);
+    }
+    if (window->menu_open) {
+        color(cr, 0xf7f8fa, false);
+        cairo_rectangle(cr, window->menu_x, window->menu_y, MENU_WIDTH, window->menu_count * MENU_HEIGHT);
+        cairo_fill_preserve(cr);
+        color(cr, 0x858c93, false);
+        cairo_set_line_width(cr, 1);
+        cairo_stroke(cr);
+        for (size_t i = 0; i < window->menu_count; i++)
+            draw_text(cr, window->menu[i].label, window->menu_x + 8,
+                      window->menu_y + (int)i * MENU_HEIGHT + 4, 14, 0x243240);
+    }
+    cairo_destroy(cr);
+    cairo_surface_flush(window->output);
+    XFlush(gui->display);
+}
+
+static void clear_menu(struct window *window)
+{
+    for (size_t i = 0; i < window->menu_count; i++)
+        free(window->menu[i].label);
+    window->menu_count = 0;
+    window->menu_open = false;
+}
+
+static void destroy_window(struct gui *gui, struct window *window)
+{
+    for (size_t i = 0; i < WINDOW_LIMIT; i++) {
+        if (gui->windows[i] == window)
+            gui->windows[i] = NULL;
+    }
+    if (window->input)
+        XDestroyIC(window->input);
+    if (window->paint)
+        cairo_surface_destroy(window->paint);
+    cairo_surface_destroy(window->output);
+    cairo_surface_destroy(window->pixels);
+    XDestroyWindow(gui->display, window->object);
+    clear_menu(window);
+    free(window->pending_controls);
+    free(window);
+}
+
+void gui_close(struct guest *guest, int fork_child)
+{
+    struct gui *gui = guest->gui;
+    guest->gui = NULL;
+    if (!gui)
+        return;
+    if (fork_child) {
+        // Xlib's buffers and resource IDs belong to the parent's connection.
+        close(ConnectionNumber(gui->display));
+        return;
+    }
+    for (size_t i = 0; i < WINDOW_LIMIT; i++)
+        if (gui->windows[i])
+            destroy_window(gui, gui->windows[i]);
+    if (gui->input)
+        XCloseIM(gui->input);
+    XCloseDisplay(gui->display);
+    free(gui);
+}
+
+static int connect_display(struct guest *guest)
+{
+    if (guest->gui)
+        return 0;
+    struct gui *gui = calloc(1, sizeof(*gui));
+    if (!gui)
+        return -ENOMEM;
+    gui->display = XOpenDisplay(NULL);
+    if (!gui->display) {
+        free(gui);
+        return -ENODEV;
+    }
+    gui->utf8 = XInternAtom(gui->display, "UTF8_STRING", False);
+    gui->wm_name = XInternAtom(gui->display, "_NET_WM_NAME", False);
+    gui->remove = XInternAtom(gui->display, "WM_DELETE_WINDOW", False);
+    gui->input = XOpenIM(gui->display, NULL, NULL, NULL);
+    guest->gui = gui;
+    return 0;
+}
+
+static void title_window(struct gui *gui, struct window *window, const char *title)
+{
+    XStoreName(gui->display, window->object, title);
+    XChangeProperty(gui->display, window->object, gui->wm_name, gui->utf8, 8,
+                    PropModeReplace, (const unsigned char *)title, (int)strlen(title));
+}
+
+static int open_window(struct guest *guest, uint64_t out, uint64_t request)
+{
+    struct {
+        uint32_t width, height;
+        uint64_t title;
+        uint8_t flags;
+    } args;
+    int error = guest_read(guest, &args, request, sizeof(args));
+    if (!error)
+        error = guest_write(guest, out, &(uint64_t){0}, 8);
+    if (error)
+        return error;
+    if (!args.width || args.width > MAX_WIDTH || !args.height || args.height > MAX_HEIGHT)
+        return -EINVAL;
+    char title[XJ_PATH];
+    error = guest_string(guest, args.title, title, sizeof(title));
+    if (error || (error = connect_display(guest)))
+        return error;
+
+    struct gui *gui = guest->gui;
+    size_t index = 0;
+    while (index < WINDOW_LIMIT && gui->windows[index])
+        index++;
+    if (index == WINDOW_LIMIT)
+        return -EMFILE;
+    struct window *window = calloc(1, sizeof(*window));
+    if (!window)
+        return -ENOMEM;
+
+    Display *display = gui->display;
+    int screen = DefaultScreen(display);
+    window->width = args.width;
+    window->height = args.height;
+    window->handle = ++gui->serial;
+    window->flags = args.flags;
+    window->object = XCreateSimpleWindow(display, RootWindow(display, screen), 32, 32,
+        args.width, args.height, 0, 0, WhitePixel(display, screen));
+    window->pixels = cairo_image_surface_create(CAIRO_FORMAT_RGB24, args.width, args.height);
+    window->output = cairo_xlib_surface_create(display, window->object,
+        DefaultVisual(display, screen), args.width, args.height);
+    gui->windows[index] = window;
+    if (cairo_surface_status(window->pixels) || cairo_surface_status(window->output)) {
+        destroy_window(gui, window);
+        return -ENOMEM;
+    }
+
+    XSelectInput(display, window->object, ExposureMask | StructureNotifyMask | ButtonPressMask |
+        ButtonReleaseMask | PointerMotionMask | KeyPressMask | KeyReleaseMask | FocusChangeMask);
+    title_window(gui, window, title);
+    XSetWMProtocols(display, window->object, &gui->remove, 1);
+    XClassHint class_hint = {.res_name = "xj380", .res_class = "XJ380Layer"};
+    XSetClassHint(display, window->object, &class_hint);
+    Atom wm_pid = XInternAtom(display, "_NET_WM_PID", False);
+    unsigned long pid = getpid();
+    XChangeProperty(display, window->object, wm_pid, XA_CARDINAL, 32,
+                    PropModeReplace, (unsigned char *)&pid, 1);
+    XSizeHints size_hint = {.flags = PMaxSize, .max_width = MAX_WIDTH, .max_height = MAX_HEIGHT};
+    if (!(args.flags & 0x80)) {
+        size_hint.flags |= PMinSize;
+        size_hint.min_width = size_hint.max_width = args.width;
+        size_hint.min_height = size_hint.max_height = args.height;
+    }
+    XSetWMNormalHints(display, window->object, &size_hint);
+    if (gui->input) {
+        window->input = XCreateIC(gui->input, XNInputStyle, XIMPreeditNothing | XIMStatusNothing,
+                                 XNClientWindow, window->object, XNFocusWindow, window->object, NULL);
+    }
+    cairo_t *cr = cairo_create(window->pixels);
+    cairo_set_source_rgb(cr, 1, 1, 1);
+    cairo_paint(cr);
+    cairo_destroy(cr);
+    error = guest_write(guest, out, &window->handle, 8);
+    if (error) {
+        destroy_window(gui, window);
+        return error;
+    }
+    XMapWindow(display, window->object);
+    XFlush(display);
+    return 0;
+}
+
+static void deliver(struct guest *guest, struct window *window, uint64_t type, uint64_t hi, uint64_t lo)
+{
+    if (window->callback)
+        guest_call(guest, window->callback, (const uint64_t[]){type, hi, lo, 0, 0, 0});
+}
+
+static void pointer_event(struct guest *guest, struct window *window, int type, int x, int y)
+{
+    if (window->timed) {
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        uint64_t ns = (uint64_t)now.tv_sec * 1000000000 + now.tv_nsec;
+        deliver(guest, window, UINT64_C(0x8000000000000000) | (++window->sequence << 8) | type,
+                ns, (uint32_t)x | ((uint64_t)(uint32_t)y << 32));
+    } else {
+        deliver(guest, window, type, x, y);
+    }
+}
+
+static unsigned special_key(KeySym key)
+{
+    static const KeySym positions[] = {
+        XK_Escape, XK_BackSpace, XK_Tab, XK_Return, XK_Caps_Lock, XK_Shift_L, XK_Control_L, XK_Alt_L,
+        XK_space, XK_F1, XK_F2, XK_F3, XK_F4, XK_F5, XK_F6, XK_F7, XK_F8, XK_F9, XK_F10, XK_F11, XK_F12,
+        XK_Num_Lock, XK_Scroll_Lock, XK_Home, XK_Up, XK_Page_Up, XK_Left, XK_Right, XK_End, XK_Down,
+        XK_Page_Down, XK_Insert, XK_Delete,
+    };
+    if (key == XK_KP_Enter)
+        key = XK_Return;
+    if (key == XK_Shift_R || key == XK_Control_R || key == XK_Alt_R)
+        key--;
+    for (unsigned i = 0; i < sizeof(positions) / sizeof(*positions); i++) {
+        if (positions[i] == key)
+            return 128 + i;
+    }
+    return key < 128 ? (unsigned)key : 0;
+}
+
+static struct control *find_control(struct window *window, uint64_t id, bool native)
+{
+    for (size_t i = 0; i < CONTROL_LIMIT; i++) {
+        struct control *control = &window->controls[i];
+        if (control->type && (native ? control->native : control->id) == id)
+            return control;
+    }
+    return NULL;
+}
+
+static void on_key(struct guest *guest, struct window *window, XKeyEvent *event)
+{
+    KeySym key = NoSymbol;
+    char text[128];
+    int count;
+    if (window->input && event->type == KeyPress) {
+        Status status;
+        count = Xutf8LookupString(window->input, event, text, sizeof(text), &key, &status);
+        if (status == XBufferOverflow)
+            count = 0;
+    } else {
+        count = XLookupString(event, text, sizeof(text), &key, NULL);
+    }
+    unsigned special = special_key(key);
+    uint64_t handle = window->handle;
+    if (special)
+        deliver(guest, window, event->type == KeyPress ? 10 : 9, 0, special);
+    if (event->type != KeyPress)
+        return;
+
+    if (!by_handle(guest->gui, handle))
+        return;
+    int control_key = special == 131 ? '\n' : special == 129 ? '\b' : special == 130 ? '\t' : 0;
+    struct control *focus = window->focused ? find_control(window, window->focused, true) : NULL;
+    if (focus) {
+        size_t length = strlen(focus->text);
+        if (control_key == '\b' && length) {
+            char *prev = g_utf8_find_prev_char(focus->text, focus->text + length);
+            if (prev)
+                *prev = 0;
+        } else if (!control_key && count > 0 && length + (size_t)count < sizeof(focus->text)) {
+            memcpy(focus->text + length, text, count);
+            focus->text[length + count] = 0;
+        }
+        present(guest->gui, window);
+    }
+    if (control_key) {
+        deliver(guest, window, 7, 0, control_key);
+    } else if (!focus && !(event->state & ControlMask)) {
+        for (int i = 0; i < count;) {
+            unsigned char lead = (unsigned char)text[i];
+            int n = lead < 128 ? 1 : lead < 224 ? 2 : lead < 240 ? 3 : 4;
+            if (lead < 32 || n > count - i)
+                break;
+            uint64_t code = 0;
+            memcpy(&code, text + i, n);
+            deliver(guest, window, 0, 0, code);
+            if (!by_handle(guest->gui, handle))
+                break;
+            i += n;
+        }
+    }
+}
+
+static void replace_backing(struct window *window, int width, int height)
+{
+    cairo_surface_t *pixels = cairo_image_surface_create(CAIRO_FORMAT_RGB24, width, height);
+    if (cairo_surface_status(pixels)) {
+        cairo_surface_destroy(pixels);
+        return;
+    }
+    cairo_t *cr = cairo_create(pixels);
+    cairo_set_source_rgb(cr, 1, 1, 1);
+    cairo_paint(cr);
+    cairo_rectangle(cr, 0, 0, window->width, window->height);
+    cairo_set_source_surface(cr, window->pixels, 0, 0);
+    cairo_fill(cr);
+    cairo_destroy(cr);
+    cairo_surface_destroy(window->pixels);
+    window->width = width;
+    window->height = height;
+    window->pixels = pixels;
+    cairo_xlib_surface_set_size(window->output, width, height);
+}
+
+static bool on_control_click(struct guest *guest, struct window *window, int x, int y)
+{
+    for (size_t i = 0; i < CONTROL_LIMIT; i++) {
+        struct control *control = &window->controls[i];
+        if (!control->type || x < control->x || y < control->y ||
+            x >= (int64_t)control->x + control->width || y >= (int64_t)control->y + control->height)
+            continue;
+        if (control->type == 3) {
+            window->focused = control->native;
+            present(guest->gui, window);
+        } else {
+            if (control->type == 2)
+                control->value = !control->value;
+            if (control->type == 4)
+                control->value = (control->height > control->width ? y - control->y : x - control->x);
+            present(guest->gui, window);
+            deliver(guest, window, 6, control->id, control->value);
+        }
+        return true;
+    }
+    window->focused = 0;
+    return false;
+}
+
+static void on_button(struct guest *guest, struct window *window, XButtonEvent *event)
+{
+    int x = event->x, y = event->y;
+    if (event->type == ButtonPress) {
+        switch (event->button) {
+        case Button1:
+            pointer_event(guest, window, 13, x, y);
+            break;
+        case Button2:
+            pointer_event(guest, window, 14, x, y);
+            break;
+        case Button3:
+            pointer_event(guest, window, 15, x, y);
+            break;
+        case Button4:
+        case Button5:
+            deliver(guest, window, 5, event->button == Button4 ? 1 : (uint64_t)-1, 0);
+            break;
+        default:
+            break;
+        }
+        return;
+    }
+
+    if (window->menu_open) {
+        int index = y >= window->menu_y ? (y - window->menu_y) / MENU_HEIGHT : -1;
+        bool picked = event->button == Button1 && index >= 0 && index < (int)window->menu_count &&
+            x >= window->menu_x && x < window->menu_x + MENU_WIDTH;
+        window->menu_open = false;
+        present(guest->gui, window);
+        if (picked)
+            deliver(guest, window, 6, window->menu[index].id, 0);
+        return;
+    }
+
+    if (event->button == Button1) {
+        uint64_t handle = window->handle;
+        if (!on_control_click(guest, window, x, y) && by_handle(guest->gui, handle))
+            pointer_event(guest, window, 2, x, y);
+        if (by_handle(guest->gui, handle))
+            pointer_event(guest, window, 12, x, y);
+    } else if (event->button == Button3) {
+        uint64_t handle = window->handle;
+        pointer_event(guest, window, 3, x, y);
+        if (by_handle(guest->gui, handle) && window->menu_count) {
+            window->menu_x = x + MENU_WIDTH > window->width ? window->width - MENU_WIDTH : x;
+            int menu_height = window->menu_count * MENU_HEIGHT;
+            window->menu_y = y + menu_height > window->height ? window->height - menu_height : y;
+            window->menu_open = true;
+            present(guest->gui, window);
+        }
+    } else if (event->button == Button2) {
+        pointer_event(guest, window, 4, x, y);
+    }
+}
+
+void gui_poll(struct guest *guest)
+{
+    struct gui *gui = guest->gui;
+    if (!gui)
+        return;
+    for (int budget = 8; budget > 0 && XPending(gui->display); budget--) {
+        XEvent event;
+        XNextEvent(gui->display, &event);
+        if (XFilterEvent(&event, None))
+            continue;
+        struct window *window = NULL;
+        for (size_t i = 0; i < WINDOW_LIMIT; i++) {
+            if (gui->windows[i] && gui->windows[i]->object == event.xany.window) {
+                window = gui->windows[i];
+                break;
+            }
+        }
+        if (!window)
+            continue;
+        switch (event.type) {
+        case FocusIn:
+        case FocusOut:
+            if (window->input) {
+                if (event.type == FocusIn)
+                    XSetICFocus(window->input);
+                else
+                    XUnsetICFocus(window->input);
+            }
+            break;
+        case Expose:
+            if (!event.xexpose.count)
+                present(gui, window);
+            break;
+        case ConfigureNotify:
+            if (event.xconfigure.width != window->width || event.xconfigure.height != window->height) {
+                int width = event.xconfigure.width, height = event.xconfigure.height;
+                if (width > 0 && width <= MAX_WIDTH && height > 0 && height <= MAX_HEIGHT) {
+                    replace_backing(window, width, height);
+                    present(gui, window);
+                    deliver(guest, window, 8, window->width, window->height);
+                }
+            }
+            break;
+        case ButtonPress:
+        case ButtonRelease:
+            on_button(guest, window, &event.xbutton);
+            break;
+        case MotionNotify:
+            pointer_event(guest, window, 1, event.xmotion.x, event.xmotion.y);
+            break;
+        case KeyPress:
+        case KeyRelease:
+            on_key(guest, window, &event.xkey);
+            break;
+        case ClientMessage:
+            if ((Atom)event.xclient.data.l[0] == gui->remove) {
+                if ((window->flags & 0x40) && window->callback) {
+                    deliver(guest, window, 20, 0, 0);
+                } else {
+                    destroy_window(gui, window);
+                    size_t remaining = 0;
+                    for (size_t i = 0; i < WINDOW_LIMIT; i++)
+                        remaining += gui->windows[i] != NULL;
+                    if (remaining == 0)
+                        guest_exit(guest, 0);
+                }
+            }
+            break;
+        }
+    }
+}
+
+struct text_request {
+    uint32_t size, version, operation, flags;
+    uint64_t handle, text, result;
+    uint32_t font, pixels, unit, anchor, reference, reserved;
+    int32_t x, y, clip_x, clip_y, clip_width, clip_height;
+    uint32_t rgb, offset;
+};
+
+struct text_metrics {
+    uint32_t size, version;
+    int32_t ascent, descent, gap, height, ref_top, ref_bottom, xheight, chwidth;
+    int32_t advance, left, top, right, bottom;
+    uint32_t glyphs;
+};
+
+static int layout_text(struct guest *guest, uint64_t address)
+{
+    struct text_request request;
+    int error = guest_read(guest, &request, address, sizeof(request));
+    if (error)
+        return error;
+    if (request.version < 1 || request.version > 2 || request.size < sizeof(request) ||
+        request.operation > 3 || !request.pixels || request.pixels > 512)
+        return -EINVAL;
+
+    struct window *window = by_handle(guest->gui, request.handle);
+    if (request.operation == 2 && !window)
+        return -EINVAL;
+    cairo_surface_t *surface = window ? (window->paint_handle == request.handle ? window->paint : window->pixels)
+        : cairo_image_surface_create(CAIRO_FORMAT_RGB24, 1, 1);
+    cairo_t *cr = cairo_create(surface);
+    if (!window)
+        cairo_surface_destroy(surface);
+
+    char text[8192] = "";
+    if (request.operation != 0)
+        error = guest_string(guest, request.text, text, sizeof(text));
+    if (error) {
+        cairo_destroy(cr);
+        return error;
+    }
+    PangoLayout *layout = text_layout(cr, text, request.pixels, request.font);
+    PangoRectangle ink, logical;
+    pango_layout_get_pixel_extents(layout, &ink, &logical);
+    int baseline = PANGO_PIXELS(pango_layout_get_baseline(layout));
+    int top = request.anchor == 1 ? -baseline : 0;
+    struct text_metrics metrics = {
+        .size = sizeof(metrics), .version = 1, .ascent = baseline,
+        .descent = logical.height - baseline, .height = logical.height,
+        .ref_top = -baseline, .ref_bottom = logical.height - baseline,
+        .xheight = (int32_t)(request.pixels * 0.55), .chwidth = (int32_t)(request.pixels * 0.60),
+        .advance = logical.width, .left = ink.x, .top = ink.y + top,
+        .right = ink.x + ink.width, .bottom = ink.y + top + ink.height,
+        .glyphs = (uint32_t)g_utf8_strlen(pango_layout_get_text(layout), -1),
+    };
+    if (request.operation == 2) {
+        if (request.flags & 1) {
+            cairo_rectangle(cr, request.clip_x, request.clip_y, request.clip_width, request.clip_height);
+            cairo_clip(cr);
+        }
+        color(cr, request.rgb, true);
+        cairo_move_to(cr, request.x - ((request.flags & 2) ? ink.x : 0), (double)request.y + top);
+        pango_cairo_show_layout(cr, layout);
+    } else if (request.operation == 3) {
+        PangoRectangle cursor;
+        int offset = request.offset <= strlen(text) ? (int)request.offset : (int)strlen(text);
+        pango_layout_get_cursor_pos(layout, offset, &cursor, NULL);
+        metrics.advance = PANGO_PIXELS(cursor.x);
+    }
+    if (request.result)
+        error = guest_write(guest, request.result, &metrics, sizeof(metrics));
+    g_object_unref(layout);
+    cairo_destroy(cr);
+    return error;
+}
+
+static GdkPixbuf *load_picture(struct guest *guest, uint64_t path_address)
+{
+    char path[XJ_PATH];
+    if (guest_path(guest, -100, path_address, path))
+        return NULL;
+    void *data;
+    size_t size;
+    if (volume_image(&guest->volume, path, &data, &size))
+        return NULL;
+    GInputStream *stream = g_memory_input_stream_new_from_data(data, size, free);
+    GdkPixbuf *image = gdk_pixbuf_new_from_stream(stream, NULL, NULL);
+    g_object_unref(stream);
+    return image;
+}
+
+static inline uint32_t to_pixel(const uint8_t *p, bool alpha)
+{
+    unsigned a = alpha ? p[3] : 255;
+    return (a << 24) | ((p[0] * a / 255) << 16) | ((p[1] * a / 255) << 8) | (p[2] * a / 255);
+}
+
+static void from_pixel(uint32_t value, uint8_t *p, bool alpha)
+{
+    p[0] = (uint8_t)(value >> 16);
+    p[1] = (uint8_t)(value >> 8);
+    p[2] = (uint8_t)value;
+    if (alpha)
+        p[3] = 255;
+}
+
+static cairo_surface_t *image_surface(GdkPixbuf *picture)
+{
+    int width = gdk_pixbuf_get_width(picture), height = gdk_pixbuf_get_height(picture);
+    if (width <= 0 || width > MAX_WIDTH || height <= 0 || height > MAX_HEIGHT)
+        return NULL;
+    cairo_surface_t *surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, width, height);
+    if (cairo_surface_status(surface)) {
+        cairo_surface_destroy(surface);
+        return NULL;
+    }
+
+    unsigned char *dest = cairo_image_surface_get_data(surface);
+    int stride = cairo_image_surface_get_stride(surface);
+    const guchar *source = gdk_pixbuf_read_pixels(picture);
+    int row = gdk_pixbuf_get_rowstride(picture);
+    int bytes = gdk_pixbuf_get_n_channels(picture);
+    for (int y = 0; y < height; y++) {
+        uint32_t *pixels = (uint32_t *)(dest + y * stride);
+        for (int x = 0; x < width; x++)
+            pixels[x] = to_pixel(source + y * row + x * bytes, bytes == 4);
+    }
+    cairo_surface_mark_dirty(surface);
+    return surface;
+}
+
+static int64_t draw_picture(struct guest *guest, cairo_t *cr, const uint64_t a[6])
+{
+    GdkPixbuf *picture = load_picture(guest, a[5]);
+    if (!picture)
+        return -ENOENT;
+    cairo_surface_t *image = image_surface(picture);
+    g_object_unref(picture);
+    if (!image)
+        return -ENOMEM;
+
+    int width = cairo_image_surface_get_width(image), height = cairo_image_surface_get_height(image);
+    cairo_translate(cr, (int32_t)a[1], (int32_t)a[2]);
+    cairo_scale(cr, a[3] ? (double)(uint32_t)a[3] / width : 1.,
+                a[4] ? (double)(uint32_t)a[4] / height : 1.);
+    cairo_set_source_surface(cr, image, 0, 0);
+    cairo_paint(cr);
+    cairo_surface_destroy(image);
+    return 0;
+}
+
+static int64_t image_to_buffer(struct guest *guest, const uint64_t a[6])
+{
+    if (!a[1] || a[1] > MAX_WIDTH || !a[2] || a[2] > MAX_HEIGHT)
+        return 0;
+    GdkPixbuf *picture = load_picture(guest, a[3]);
+    if (!picture)
+        return 0;
+    GdkPixbuf *scaled = gdk_pixbuf_scale_simple(picture, a[1], a[2], GDK_INTERP_BILINEAR);
+    g_object_unref(picture);
+    if (!scaled)
+        return 0;
+
+    int bytes = gdk_pixbuf_get_n_channels(scaled);
+    size_t row = gdk_pixbuf_get_rowstride(scaled);
+    const guchar *data = gdk_pixbuf_read_pixels(scaled);
+    uint8_t *out = malloc(a[1] * 4);
+    int error = out ? 0 : -ENOMEM;
+    for (size_t y = 0; !error && y < a[2]; y++) {
+        for (size_t x = 0; x < a[1]; x++) {
+            memcpy(out + x * 4, data + y * row + x * bytes, (size_t)bytes);
+            if (bytes == 3)
+                out[x * 4 + 3] = 255;
+        }
+        error = guest_write(guest, a[0] + y * a[1] * 4, out, a[1] * 4);
+    }
+    free(out);
+    g_object_unref(scaled);
+    return !error;
+}
+
+static int pixels_io(struct guest *guest, cairo_surface_t *surface, const uint64_t a[6],
+                     bool write, bool alpha)
+{
+    if (a[3] > MAX_WIDTH || a[4] > MAX_HEIGHT)
+        return -EINVAL;
+    size_t channels = alpha ? 4 : 3, bytes = a[3] * channels;
+    uint8_t *row = malloc(bytes ? bytes : 1);
+    if (!row)
+        return -ENOMEM;
+
+    cairo_surface_flush(surface);
+    uint8_t *data = cairo_image_surface_get_data(surface);
+    size_t stride = cairo_image_surface_get_stride(surface);
+    int width = cairo_image_surface_get_width(surface), height = cairo_image_surface_get_height(surface);
+    int error = 0;
+    for (size_t y = 0; !error && y < a[4]; y++) {
+        int64_t py = (int32_t)a[2] + (int64_t)y;
+        uint64_t address = a[5] + y * bytes;
+        if (write) {
+            error = guest_read(guest, row, address, bytes);
+            if (error)
+                break;
+        } else {
+            memset(row, 0, bytes);
+        }
+        if (py >= 0 && py < height) {
+            uint32_t *pixels = (uint32_t *)(data + (size_t)py * stride);
+            for (size_t x = 0; x < a[3]; x++) {
+                int64_t px = (int32_t)a[1] + (int64_t)x;
+                if (px < 0 || px >= width)
+                    continue;
+                if (write) {
+                    const uint8_t *source = row + x * channels;
+                    uint32_t pixel = to_pixel(source, alpha);
+                    if (alpha && source[3] < 255) {
+                        unsigned inverse = 255 - source[3];
+                        uint32_t behind = pixels[px];
+                        pixel = ((pixel & 0xff) + (behind & 0xff) * inverse / 255) |
+                            ((((pixel >> 8) & 0xff) + ((behind >> 8) & 0xff) * inverse / 255) << 8) |
+                            ((((pixel >> 16) & 0xff) + ((behind >> 16) & 0xff) * inverse / 255) << 16);
+                    }
+                    pixels[px] = pixel;
+                } else {
+                    from_pixel(pixels[px], row + x * channels, alpha);
+                }
+            }
+        }
+        if (!write)
+            error = guest_write(guest, address, row, bytes);
+    }
+    if (write)
+        cairo_surface_mark_dirty(surface);
+    free(row);
+    return error;
+}
+
+static int64_t draw(struct guest *guest, cairo_surface_t *surface, uint64_t number, const uint64_t a[6])
+{
+    int result = 0;
+    bool point = number == 7396;
+    int x = (int32_t)a[1], y = (int32_t)a[2], x2 = (int32_t)a[3], y2 = (int32_t)a[4];
+    cairo_t *cr = cairo_create(surface);
+    cairo_set_line_width(cr, 1);
+    switch (number) {
+    case 7396:
+    case 7398:
+    case 7399:
+        color(cr, point ? (uint32_t)a[3] : (uint32_t)a[5], false);
+        cairo_rectangle(cr, x + (number == 7398 ? .5 : 0), y + (number == 7398 ? .5 : 0),
+                        point ? 1 : (double)x2 - x + (number == 7399),
+                        point ? 1 : (double)y2 - y + (number == 7399));
+        if (number == 7398)
+            cairo_stroke(cr);
+        else
+            cairo_fill(cr);
+        break;
+    case 7397:
+        color(cr, a[5], false);
+        cairo_move_to(cr, x + .5, y + .5);
+        cairo_line_to(cr, x2 + .5, y2 + .5);
+        cairo_stroke(cr);
+        break;
+    case 7400:
+    case 7401:
+        if (x2 >= 0 && x2 <= MAX_WIDTH) {
+            color(cr, a[4], false);
+            cairo_arc(cr, x, y, x2, 0, 2 * M_PI);
+            if (number == 7401)
+                cairo_fill(cr);
+            else
+                cairo_stroke(cr);
+        }
+        break;
+    case 7402:
+    case 7414:
+    case 7415: {
+        char text[8192];
+        bool measured = number == 7414;
+        result = guest_string(guest, measured ? a[2] : a[3], text, sizeof(text));
+        if (!result) {
+            uint32_t width = draw_text(cr, text, measured ? (int32_t)(a[1] >> 32) : x,
+                                      measured ? (int32_t)a[1] : y, measured ? x2 : y2,
+                                      measured ? a[4] : a[5]);
+            if (measured && a[5])
+                result = guest_write(guest, a[5], &width, sizeof(width));
+        }
+        break;
+    }
+    case 7403:
+    case 7404:
+    case 7419:
+        result = draw_picture(guest, cr, a);
+        break;
+    case 7447:
+        // Drawing a missing icon returns zero so the client can use its fallback.
+        result = 0;
+        break;
+    default:
+        result = -ENOSYS;
+    }
+    cairo_destroy(cr);
+    return result;
+}
+
+static int64_t paint_call(struct guest *guest, const uint64_t a[6])
+{
+    struct window *window = by_handle(guest->gui, a[1]);
+    if (!window || window->handle != a[1])
+        return -EINVAL;
+    if (a[0] == 0) {
+        if (a[2] != (uint64_t)window->width || a[3] != (uint64_t)window->height)
+            return -EAGAIN;
+        if (window->paint)
+            return -EBUSY;
+        window->paint = cairo_image_surface_create(CAIRO_FORMAT_RGB24, window->width, window->height);
+        if (cairo_surface_status(window->paint)) {
+            cairo_surface_destroy(window->paint);
+            window->paint = NULL;
+            return -ENOMEM;
+        }
+        window->paint_handle = PAINT_TAG | ++guest->gui->serial;
+        return (int64_t)window->paint_handle;
+    }
+    if (!window->paint || window->paint_handle != a[2])
+        return -EINVAL;
+    if (a[0] == 3) {
+        struct {uint32_t size, version, count, reserved; uint64_t items;} desc;
+        int error = guest_read(guest, &desc, a[3], sizeof(desc));
+        if (error || desc.version != 1 || desc.size < sizeof(desc) || desc.count > CONTROL_LIMIT)
+            return error ? error : -EINVAL;
+        struct control *pending = calloc(CONTROL_LIMIT, sizeof(*pending));
+        if (!pending)
+            return -ENOMEM;
+        for (size_t i = 0; !error && i < desc.count; i++) {
+            struct {
+                uint64_t key, id;
+                uint32_t type, flags;
+                int32_t x, y, width, height, value, extent;
+                char text[RETURN_TEXT_LIMIT];
+            } item;
+            uint64_t item_address = desc.items + i * sizeof(item);
+            error = guest_read(guest, &item, item_address, sizeof(item));
+            if (error)
+                break;
+            if (item.type < 1 || item.type > 5 || item.width <= 0 || item.height <= 0) {
+                error = -EINVAL;
+                break;
+            }
+            pending[i] = (struct control){.id = item.key, .type = item.type, .x = item.x, .y = item.y,
+                .width = item.width, .height = item.height, .value = item.value, .extent = item.extent};
+            memcpy(pending[i].text, item.text, sizeof(item.text) - 1);
+            if (item.type == 3) {
+                struct control *current = find_control(window, item.key, false);
+                pending[i].native = current ? current->native : ++guest->gui->serial;
+                if (current && !(item.flags & 2))
+                    memcpy(pending[i].text, current->text, sizeof(item.text));
+                error = guest_write(guest, item_address + 8, &pending[i].native, 8);
+                if (item.flags & 1)
+                    window->focused = pending[i].native;
+            }
+        }
+        if (error) {
+            free(pending);
+            return error;
+        }
+        free(window->pending_controls);
+        window->pending_controls = pending;
+        return 0;
+    }
+    if (a[0] != 1 && a[0] != 2)
+        return -EINVAL;
+    int error = 0;
+    if (a[0] == 1) {
+        if (cairo_image_surface_get_width(window->paint) != window->width ||
+            cairo_image_surface_get_height(window->paint) != window->height) {
+            error = -EAGAIN;
+        } else {
+            cairo_surface_destroy(window->pixels);
+            window->pixels = cairo_surface_reference(window->paint);
+            if (window->pending_controls)
+                memcpy(window->controls, window->pending_controls, sizeof(window->controls));
+            present(guest->gui, window);
+        }
+    }
+    cairo_surface_destroy(window->paint);
+    window->paint = NULL;
+    window->paint_handle = 0;
+    free(window->pending_controls);
+    window->pending_controls = NULL;
+    return error;
+}
+
+static int register_menu(struct guest *guest, struct window *window, uint64_t address, uint64_t count)
+{
+    if (count > MENU_LIMIT)
+        return -E2BIG;
+    clear_menu(window);
+    for (size_t i = 0; i < count; i++) {
+        uint64_t item[2];
+        char text[RETURN_TEXT_LIMIT];
+        int error = guest_read(guest, item, address + i * sizeof(item), sizeof(item));
+        if (!error)
+            error = guest_string(guest, item[1], text, sizeof(text));
+        char *label = error ? NULL : strdup(text);
+        if (!label) {
+            clear_menu(window);
+            return error ? error : -ENOMEM;
+        }
+        window->menu[window->menu_count++] = (struct menu_item){item[0], label};
+    }
+    return 0;
+}
+
+static int64_t control_call(struct guest *guest, struct window *window, uint64_t number,
+                            const uint64_t a[6])
+{
+    if (number == 7457 || number == 7458) {
+        if (!guest->gui)
+            return -EINVAL;
+        for (size_t i = 0; i < WINDOW_LIMIT; i++) {
+            window = guest->gui->windows[i];
+            struct control *control = window ? find_control(window, a[0], true) : NULL;
+            if (control) {
+                if (number == 7457)
+                    return guest_write(guest, a[1], control->text, strlen(control->text) + 1);
+                memset(control, 0, sizeof(*control));
+                present(guest->gui, window);
+                return 0;
+            }
+        }
+        return -EINVAL;
+    }
+    if (!window)
+        return -EINVAL;
+    bool button = number == 7410 || number == 7411;
+    bool create = button || number == 7456 || number == 7460 || number == 7467 || number == 7468;
+    uint64_t id = button || !create ? a[1] : (number == 7460 ? a[4] : a[5]);
+    struct control *control = number == 7456 ? NULL : find_control(window, id, false);
+    if (create) {
+        if (!control) {
+            for (size_t i = 0; i < CONTROL_LIMIT; i++) {
+                if (!window->controls[i].type) {
+                    control = &window->controls[i];
+                    break;
+                }
+            }
+        }
+        if (!control)
+            return -ENOSPC;
+        struct control updated = {.id = id, .type = 1, .x = (int32_t)a[2], .y = (int32_t)a[3],
+            .height = 26, .width = 100};
+        int error = 0;
+        if (button) {
+            error = guest_string(guest, a[4], updated.text, sizeof(updated.text));
+        } else {
+            updated.x = (int32_t)a[1];
+            updated.y = (int32_t)a[2];
+            if (number == 7456) {
+                updated.type = 3;
+                updated.native = ++guest->gui->serial;
+                updated.id = updated.native;
+                updated.width = (int32_t)a[3];
+                if (a[4])
+                    error = guest_string(guest, a[4], updated.text, sizeof(updated.text));
+                window->focused = updated.native;
+            } else if (number == 7460) {
+                updated.type = 2;
+                updated.value = !!a[3];
+                updated.width = 56;
+            } else {
+                updated.type = 4;
+                updated.extent = (int32_t)a[4];
+                updated.width = number == 7468 ? (int32_t)a[3] : 14;
+                updated.height = number == 7467 ? (int32_t)a[3] : 14;
+            }
+        }
+        if (error)
+            return error;
+        *control = updated;
+    } else if (control) {
+        if (number == 7461 || number == 7470)
+            control->value = (int32_t)a[2];
+        else
+            memset(control, 0, sizeof(*control));
+    }
+    present(guest->gui, window);
+    return number == 7456 && control ? (int64_t)control->native : 0;
+}
+
+static int set_icon(struct guest *guest, struct window *window, uint64_t address)
+{
+    GdkPixbuf *picture = load_picture(guest, address);
+    if (!picture)
+        return -ENOENT;
+    GdkPixbuf *icon = gdk_pixbuf_scale_simple(picture, 48, 48, GDK_INTERP_BILINEAR);
+    g_object_unref(picture);
+    if (!icon)
+        return -ENOMEM;
+    unsigned long *data = malloc((48 * 48 + 2) * sizeof(*data));
+    if (!data) {
+        g_object_unref(icon);
+        return -ENOMEM;
+    }
+    data[0] = data[1] = 48;
+    size_t row = gdk_pixbuf_get_rowstride(icon), stride = gdk_pixbuf_get_n_channels(icon);
+    const guchar *pixels = gdk_pixbuf_read_pixels(icon);
+    for (size_t y = 0; y < 48; y++) {
+        for (size_t x = 0; x < 48; x++) {
+            const guchar *p = pixels + y * row + x * stride;
+            data[2 + y * 48 + x] = (unsigned long)(stride == 4 ? p[3] : 255) << 24 |
+                (unsigned long)p[0] << 16 | (unsigned long)p[1] << 8 | p[2];
+        }
+    }
+    Atom property = XInternAtom(guest->gui->display, "_NET_WM_ICON", False);
+    XChangeProperty(guest->gui->display, window->object, property, XA_CARDINAL, 32,
+                    PropModeReplace, (unsigned char *)data, 48 * 48 + 2);
+    free(data);
+    g_object_unref(icon);
+    return 0;
+}
+
+int64_t gui_call(struct guest *guest, uint64_t number, const uint64_t a[6])
+{
+    struct gui *gui = guest->gui;
+    struct window *window = by_handle(gui, a[0]);
+    switch (number) {
+    case 7392:
+        return open_window(guest, a[0], a[1]);
+    case 7431: {
+        char text[8192];
+        int error = guest_string(guest, a[0], text, sizeof(text));
+        if (error)
+            return error;
+        cairo_surface_t *image = cairo_image_surface_create(CAIRO_FORMAT_RGB24, 1, 1);
+        cairo_t *cr = cairo_create(image);
+        int width = draw_text(cr, text, 0, 0, a[1], 0);
+        cairo_destroy(cr);
+        cairo_surface_destroy(image);
+        return width;
+    }
+    case 7440: {
+        GdkPixbuf *picture = load_picture(guest, a[2]);
+        if (!picture)
+            return -ENOENT;
+        uint32_t width = gdk_pixbuf_get_width(picture), height = gdk_pixbuf_get_height(picture);
+        g_object_unref(picture);
+        int error = a[0] ? guest_write(guest, a[0], &width, 4) : 0;
+        return !error && a[1] ? guest_write(guest, a[1], &height, 4) : error;
+    }
+    case 7463:
+        return image_to_buffer(guest, a);
+    case 7494:
+        return paint_call(guest, a);
+    case 7504:
+        return layout_text(guest, a[0]);
+    case 7410: case 7411: case 7432:
+    case 7456: case 7457: case 7458: case 7460: case 7461: case 7462:
+    case 7467: case 7468: case 7469: case 7470:
+        return control_call(guest, window, number, a);
+    case 7393: case 7394: case 7395: case 7396: case 7397: case 7398: case 7399: case 7400:
+    case 7401: case 7402: case 7403: case 7404: case 7405: case 7406: case 7407: case 7408:
+    case 7409: case 7414: case 7415: case 7417: case 7419: case 7426: case 7436: case 7437:
+    case 7438: case 7447: case 7510:
+        break;
+    default:
+        return XJ_UNHANDLED;
+    }
+    if (!window)
+        return number == 7405 ? 0 : -EINVAL;
+    cairo_surface_t *surface = window->paint_handle == a[0] ? window->paint : window->pixels;
+    switch (number) {
+    case 7393: {
+        char title[XJ_PATH];
+        int error = guest_string(guest, a[1], title, sizeof(title));
+        if (!error)
+            title_window(gui, window, title);
+        return error;
+    }
+    case 7394:
+        destroy_window(gui, window);
+        return 0;
+    case 7395:
+        return set_icon(guest, window, a[1]);
+    case 7405:
+        window->callback = a[1];
+        window->timed = a[2] & 1;
+        return 1;
+    case 7406: case 7407: case 7408: case 7417:
+        return pixels_io(guest, surface, a, number == 7407 || number == 7408,
+                         number == 7408 || number == 7417);
+    case 7409:
+    case 7438:
+        present(gui, window);
+        return 0;
+    case 7426: {
+        uint64_t width = window->width, height = window->height;
+        int error = a[1] ? guest_write(guest, a[1], &width, 8) : 0;
+        return !error && a[2] ? guest_write(guest, a[2], &height, 8) : error;
+    }
+    case 7436:
+        return register_menu(guest, window, a[1], a[2]);
+    case 7437:
+        clear_menu(window);
+        return 0;
+    case 7510:
+        if (a[1] == 0)
+            return 0;
+        if (a[1] == 3)
+            XIconifyWindow(gui->display, window->object, DefaultScreen(gui->display));
+        else if (a[1] == 5 || a[1] == 6)
+            XMapRaised(gui->display, window->object);
+        else
+            return -ENOTSUP;
+        XFlush(gui->display);
+        return 0;
+    default:
+        return draw(guest, surface, number, a);
+    }
+}

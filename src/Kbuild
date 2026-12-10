@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 always-y := xj380
-xj380_objects := main.o guest.o elf.o syscall.o volume.o files.o memory.o xapi_file.o
+ccflags-y += $(GUI_CFLAGS)
+xj380_objects := main.o guest.o elf.o syscall.o volume.o files.o memory.o xapi_file.o gui.o system.o
 
 quiet_cmd_xj_link = LD      $@
-      cmd_xj_link = $(CC) $(XJ_LDFLAGS) -o $@ $(real-prereqs) -Wl,--wrap=OpSyscall -pthread -lm -lsqlite3
+      cmd_xj_link = $(CC) $(XJ_LDFLAGS) -o $@ $(real-prereqs) -Wl,--wrap=OpSyscall -pthread -lm -lsqlite3 $(GUI_LIBS)
 
 $(obj)/xj380: $(addprefix $(obj)/,$(xj380_objects)) $(BLINK_ARCHIVE) FORCE
 	$(call if_changed,xj_link)

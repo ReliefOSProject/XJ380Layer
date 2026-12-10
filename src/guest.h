@@ -7,6 +7,7 @@
 #include "files.h"
 
 struct Machine;
+struct gui;
 struct file_view;
 
 enum {
@@ -27,7 +28,10 @@ struct guest {
     struct Machine *cpu;
     int status;
     int trace;
+    int parent_pid;
     struct volume volume;
+    struct gui *gui;
+    uint64_t function_stack;
     struct file_view *views;
     struct fd_entry fds[XJ_FDS];
     char cwd[XJ_PATH];
@@ -47,7 +51,9 @@ int guest_write(struct guest *guest, uint64_t address, const void *data, size_t 
 int guest_string(struct guest *guest, uint64_t address, char *out, size_t size);
 uint64_t guest_alloc(struct guest *guest, uint64_t bytes, int prot);
 int guest_release(struct guest *guest, uint64_t addr, uint64_t bytes);
+int64_t system_call(struct guest *, uint64_t, const uint64_t[6]);
 int64_t memory_call(struct guest *, uint64_t, const uint64_t[6]);
+int64_t guest_call(struct guest *, uint64_t, const uint64_t[6]);
 _Noreturn void guest_exit(struct guest *guest, int status);
 
 #endif

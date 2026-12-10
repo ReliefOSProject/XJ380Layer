@@ -2,6 +2,7 @@
 #include "guest.h"
 
 #include <errno.h>
+#include <locale.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -14,6 +15,7 @@ int main(int argc, char **argv)
         return argc >= 2 ? 0 : 2;
     }
 
+    setlocale(LC_CTYPE, "");
     signal(SIGPIPE, SIG_IGN);
     void *image = NULL;
     size_t size;

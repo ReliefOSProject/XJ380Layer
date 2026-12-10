@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "guest.h"
+#include "gui.h"
 
 #include <errno.h>
 #include <inttypes.h>
@@ -22,6 +23,12 @@ static int64_t dispatch(struct guest *guest, uint64_t number, const uint64_t arg
     if (result != XJ_UNHANDLED)
         return result;
     result = memory_call(guest, number, args);
+    if (result != XJ_UNHANDLED)
+        return result;
+    result = gui_call(guest, number, args);
+    if (result != XJ_UNHANDLED)
+        return result;
+    result = system_call(guest, number, args);
     if (result != XJ_UNHANDLED)
         return result;
     switch (number) {

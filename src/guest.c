@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "guest.h"
+#include "gui.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -12,6 +13,7 @@
 
 #include "blink/bus.h"
 #include "blink/flag.h"
+#include "blink/endian.h"
 #include "blink/machine.h"
 #include "blink/map.h"
 
@@ -106,6 +108,49 @@ int guest_string(struct guest *guest, uint64_t address, char *out, size_t size)
     return -ENAMETOOLONG;
 }
 
+int64_t guest_call(struct guest *guest, uint64_t address, const uint64_t a[6])
+{
+    enum { CALL_STACK_SIZE = 128 * 1024 };
+    if (guest_check(guest, address, 1, PROT_EXEC))
+        return -EFAULT;
+    if (!guest->function_stack) {
+        guest->function_stack = guest_alloc(guest, CALL_STACK_SIZE, PROT_READ | PROT_WRITE);
+        if (!guest->function_stack)
+            return -ENOMEM;
+    }
+    const uint64_t sentinel = XJ_ADDRESS_LIMIT - 1;
+    uint64_t stack = guest->function_stack + CALL_STACK_SIZE - 8;
+    int error = guest_write(guest, stack, &sentinel, 8);
+    if (error)
+        return error;
+
+    struct Machine *machine = guest->cpu;
+    uint64_t ip = machine->ip;
+    uint32_t flags = machine->flags, mxcsr = machine->mxcsr;
+    struct MachineFpu fpu = machine->fpu;
+    unsigned char regs[sizeof(machine->beg)], xmm[sizeof(machine->xmm)];
+    memcpy(regs, machine->beg, sizeof(regs));
+    memcpy(xmm, machine->xmm, sizeof(xmm));
+    Put64(machine->sp, stack);
+    Put64(machine->di, a[0]);
+    Put64(machine->si, a[1]);
+    Put64(machine->dx, a[2]);
+    Put64(machine->cx, a[3]);
+    Put64(machine->r8, a[4]);
+    Put64(machine->r9, a[5]);
+    machine->ip = address;
+    while (machine->ip != sentinel)
+        ExecuteInstruction(machine);
+    int64_t result = (int64_t)Get64(machine->ax);
+    machine->ip = ip;
+    machine->flags = flags;
+    machine->mxcsr = mxcsr;
+    machine->fpu = fpu;
+    memcpy(machine->beg, regs, sizeof(regs));
+    memcpy(machine->xmm, xmm, sizeof(xmm));
+    return result;
+}
+
 _Noreturn void guest_exit(struct guest *guest, int status)
 {
     guest->status = status & 255;
@@ -153,8 +198,11 @@ int guest_execute(const void *image, size_t size, char *const argv[], char *cons
         if (!result) {
             machine->canhalt = true;
             if (sigsetjmp(machine->onhalt, 1) == 0) {
-                for (;;)
-                    ExecuteInstruction(machine);
+                for (;;) {
+                    gui_poll(guest);
+                    for (unsigned i = 0; i < 4096; i++)
+                        ExecuteInstruction(machine);
+                }
             }
             result = guest->status;
         }
@@ -164,6 +212,7 @@ int guest_execute(const void *image, size_t size, char *const argv[], char *cons
         FreeSystem(system);
     }
 out:
+    gui_close(guest, 0);
     xapi_files_reset(guest);
     files_close(guest, false);
     volume_close(&guest->volume);
