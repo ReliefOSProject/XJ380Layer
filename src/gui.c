@@ -27,6 +27,12 @@ enum {
     MENU_WIDTH = 216,
     CONTROL_LIMIT = 192,
     RETURN_TEXT_LIMIT = 256,
+    ANIMATION_LIMIT = 64,
+    ANIMATION_PENDING = 0,
+    ANIMATION_RUNNING,
+    ANIMATION_PAUSED,
+    ANIMATION_COMPLETE,
+    ANIMATION_CANCELLED,
 };
 
 enum { TEXT_READ_ONLY = 1, TEXT_PASSWORD = 2 };
@@ -44,6 +50,31 @@ struct control {
 struct menu_item {
     uint64_t id;
     char *label;
+};
+
+struct animation_desc {
+    uint32_t size, version, target, flags;
+    uint64_t window, tag, duration, delay;
+    uint32_t curve, curve_reserved;
+    int32_t parameters[4];
+    uint32_t count, reserved;
+    int32_t from[4], to[4];
+    uint64_t reserved64[2];
+};
+
+struct animation_frame {
+    uint32_t size, version, state, count;
+    uint64_t handle, tag, elapsed;
+    uint32_t progress, reserved;
+    int32_t values[4];
+    uint64_t sequence, reserved64;
+};
+
+struct animation {
+    struct animation_desc desc;
+    struct animation_frame frame;
+    uint64_t start, paused_at;
+    bool paused, notify;
 };
 
 struct window {
@@ -78,6 +109,8 @@ struct gui {
     uint64_t selection_window, selection_control;
     time_t selection_until;
     uint64_t serial;
+    uint64_t animation_update;
+    struct animation animations[ANIMATION_LIMIT];
     struct window *windows[WINDOW_LIMIT];
 };
 
@@ -229,6 +262,15 @@ static void destroy_window(struct guest *guest, struct gui *gui, struct window *
     for (size_t i = 0; i < WINDOW_LIMIT; i++) {
         if (gui->windows[i] == window)
             gui->windows[i] = NULL;
+    }
+    for (size_t i = 0; i < ANIMATION_LIMIT; i++) {
+        struct animation *animation = &gui->animations[i];
+        if (animation->frame.handle && animation->desc.window == window->handle &&
+            animation->frame.state < ANIMATION_COMPLETE) {
+            animation->frame.state = ANIMATION_CANCELLED;
+            animation->frame.sequence++;
+            animation->notify = false;
+        }
     }
     if (window->input)
         XDestroyIC(window->input);
@@ -456,6 +498,172 @@ static void deliver(struct guest *guest, struct window *window, uint64_t type, u
 {
     if (window->callback)
         guest_call(guest, window->callback, (const uint64_t[]){type, hi, lo, 0, 0, 0});
+}
+
+static uint64_t animation_time(void)
+{
+    struct timespec now;
+    if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
+        return 0;
+    return (uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
+static void animation_frame(struct gui *gui, struct animation *animation, uint64_t now, bool finish)
+{
+    struct animation_frame *frame = &animation->frame;
+    struct animation_desc *desc = &animation->desc;
+    uint64_t elapsed = now > animation->start ? now - animation->start : 0;
+    if (finish || elapsed > desc->duration)
+        elapsed = desc->duration;
+    unsigned state = now < animation->start && !finish ? ANIMATION_PENDING :
+        elapsed >= desc->duration ? ANIMATION_COMPLETE :
+        animation->paused ? ANIMATION_PAUSED : ANIMATION_RUNNING;
+    if (state == frame->state && elapsed == frame->elapsed && frame->sequence)
+        return;
+
+    frame->state = state;
+    frame->elapsed = elapsed;
+    frame->progress = state == ANIMATION_COMPLETE ? 65536 :
+        desc->duration ? elapsed * 65536 / desc->duration : 0;
+    double fraction = frame->progress / 65536.;
+    if (desc->curve == 1) {
+        double inverse = 1. - fraction;
+        fraction = 1. - inverse * inverse * inverse;
+    }
+    for (size_t i = 0; i < desc->count; i++)
+        frame->values[i] = (int32_t)llround(desc->from[i] +
+            ((double)desc->to[i] - desc->from[i]) * fraction);
+    if (desc->target == 1 && state != ANIMATION_PENDING) {
+        struct window *window = by_handle(gui, desc->window);
+        if (window)
+            XMoveWindow(gui->display, window->object, frame->values[0], frame->values[1]);
+    }
+    frame->sequence++;
+    animation->notify = desc->flags & 2;
+}
+
+static void animations_poll(struct guest *guest, struct gui *gui)
+{
+    uint64_t now = animation_time();
+    if (now - gui->animation_update >= 16) {
+        gui->animation_update = now;
+        for (size_t i = 0; i < ANIMATION_LIMIT; i++) {
+            struct animation *a = &gui->animations[i];
+            if (a->frame.handle && a->frame.state < ANIMATION_COMPLETE)
+                animation_frame(gui, a, a->paused ? a->paused_at : now, false);
+        }
+    }
+    for (size_t i = 0; i < ANIMATION_LIMIT && guest->gui == gui; i++) {
+        struct animation *a = &gui->animations[i];
+        if (!a->notify)
+            continue;
+        a->notify = false;
+        struct window *window = by_handle(gui, a->desc.window);
+        if (window)
+            deliver(guest, window, 17, a->frame.handle, a->desc.tag);
+    }
+}
+
+static int animation_start(struct guest *guest, struct gui *gui, uint64_t input, uint64_t output)
+{
+    struct animation_desc desc;
+    int error = guest_read(guest, &desc, input, sizeof(desc));
+    if (error)
+        return error;
+    if (desc.size < sizeof(desc) || desc.version != 1 || (desc.flags & ~3U) ||
+        desc.reserved || desc.reserved64[0] || desc.reserved64[1] || desc.curve > 1 ||
+        desc.curve_reserved || desc.duration > 86400000 || desc.delay > 86400000 ||
+        (desc.target != 1 && desc.target != 2) || !desc.count || desc.count > 4 ||
+        (desc.target == 1 && desc.count != 2) || (desc.target == 2 && (desc.flags & 1)))
+        return -EINVAL;
+    for (size_t i = 0; i < 4; i++)
+        if (desc.parameters[i] || (i >= desc.count && (desc.from[i] || desc.to[i])))
+            return -EINVAL;
+    struct window *window = by_handle(gui, desc.window);
+    if (!window || window->handle != desc.window)
+        return -ENOENT;
+    size_t i = 0;
+    while (i < ANIMATION_LIMIT && gui->animations[i].frame.handle)
+        i++;
+    if (i == ANIMATION_LIMIT)
+        return -ENOSPC;
+    if (desc.flags & 1) {
+        Window child;
+        int x = 0, y = 0;
+        XTranslateCoordinates(gui->display, window->object, DefaultRootWindow(gui->display),
+                              0, 0, &x, &y, &child);
+        desc.from[0] = x;
+        desc.from[1] = y;
+    }
+    uint64_t handle = ++gui->serial;
+    error = guest_write(guest, output, &handle, sizeof(handle));
+    if (error)
+        return error;
+    struct animation *animation = &gui->animations[i];
+    *animation = (struct animation){
+        .desc = desc,
+        .frame = {.size = sizeof(animation->frame), .version = 1, .count = desc.count,
+                  .handle = handle, .tag = desc.tag},
+        .start = animation_time() + desc.delay,
+    };
+    memcpy(animation->frame.values, desc.from, sizeof(desc.from));
+    return 0;
+}
+
+static int animation_call(struct guest *guest, uint64_t number, const uint64_t args[6])
+{
+    struct gui *gui = guest->gui;
+    if (number == 7487)
+        return animation_start(guest, gui, args[0], args[1]);
+    if (!gui || !args[0])
+        return -ENOENT;
+    size_t i = 0;
+    while (i < ANIMATION_LIMIT && gui->animations[i].frame.handle != args[0])
+        i++;
+    if (i == ANIMATION_LIMIT)
+        return -ENOENT;
+    struct animation *a = &gui->animations[i];
+    if (number == 7490) {
+        *a = (struct animation){0};
+        return 0;
+    }
+    if (number == 7489) {
+        uint32_t header[2];
+        int error = guest_read(guest, header, args[1], sizeof(header));
+        if (error)
+            return error;
+        if (header[0] < sizeof(a->frame) || header[1] != 1)
+            return -EINVAL;
+        return guest_write(guest, args[1], &a->frame, sizeof(a->frame));
+    }
+    if (a->frame.state >= ANIMATION_COMPLETE)
+        return -EALREADY;
+    uint64_t now = animation_time();
+    switch (args[1]) {
+    case 1:
+        if (!a->paused) {
+            a->paused = true;
+            a->paused_at = now;
+            animation_frame(gui, a, now, false);
+        }
+        return 0;
+    case 2:
+        if (a->paused) {
+            a->start += now - a->paused_at;
+            a->paused = false;
+        }
+        return 0;
+    case 3:
+        a->frame.state = ANIMATION_CANCELLED;
+        a->frame.sequence++;
+        a->notify = a->desc.flags & 2;
+        return 0;
+    case 4:
+        animation_frame(gui, a, now, true);
+        return 0;
+    default:
+        return -EINVAL;
+    }
 }
 
 static struct control *find_control(struct window *, uint64_t id, bool native);
@@ -940,6 +1148,9 @@ void gui_poll(struct guest *guest)
 {
     struct gui *gui = guest->gui;
     if (!gui)
+        return;
+    animations_poll(guest, gui);
+    if (guest->gui != gui)
         return;
     if (gui->selection_window && time(NULL) > gui->selection_until)
         complete_selection(guest, NULL, 0);
@@ -1636,6 +1847,8 @@ int64_t gui_call(struct guest *guest, uint64_t number, const uint64_t a[6])
         return image_to_buffer(guest, a);
     case 7484:
         return ime_context(guest, a[0]);
+    case 7487: case 7488: case 7489: case 7490:
+        return animation_call(guest, number, a);
     case 7493:
         return clipboard_window_call(guest, a);
     case 7494:
