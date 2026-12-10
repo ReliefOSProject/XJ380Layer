@@ -8,10 +8,14 @@ mkdir -p "$output/tests"
 xdg=$(mktemp -d "$output/tests/.xdg.XXXXXXXX")
 trap 'rm -rf "$xdg"' EXIT HUP INT TERM
 export XDG_DATA_HOME=$xdg
-"$compiler" -nostdlib -static -no-pie -fno-stack-protector -Wl,-Ttext=0x200000 \
-    -o "$output/tests/clipboard.elf" "$(dirname "$0")/clipboard.c"
+for test_name in paint clipboard; do
+    "$compiler" -nostdlib -static -no-pie -fno-stack-protector -Wl,-Ttext=0x200000 \
+        -o "$output/tests/$test_name.elf" "$(dirname "$0")/$test_name.c"
+done
 
 xj380=$output/src/xj380
+"$xj380" "$output/tests/paint.elf"
+printf '%s\n' 'Partial paint commits preserve untouched window pixels'
 probe=$output/tests/clipboard.elf
 "$xj380" "$probe"
 printf '%s' 'from host!' | xsel --clipboard --input

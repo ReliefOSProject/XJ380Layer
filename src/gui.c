@@ -2002,12 +2002,19 @@ static int64_t paint_call(struct guest *guest, const uint64_t a[6])
             return -EAGAIN;
         if (window->paint)
             return -EBUSY;
-        window->paint = cairo_image_surface_create(CAIRO_FORMAT_RGB24, window->width, window->height);
-        if (cairo_surface_status(window->paint)) {
-            cairo_surface_destroy(window->paint);
-            window->paint = NULL;
+        cairo_surface_t *paint = cairo_image_surface_create(CAIRO_FORMAT_RGB24, window->width,
+                                                            window->height);
+        cairo_t *cr = cairo_create(paint);
+        /* Incremental painting starts with the last committed window contents. */
+        cairo_set_source_surface(cr, window->pixels, 0, 0);
+        cairo_paint(cr);
+        cairo_status_t status = cairo_status(cr);
+        cairo_destroy(cr);
+        if (status != CAIRO_STATUS_SUCCESS) {
+            cairo_surface_destroy(paint);
             return -ENOMEM;
         }
+        window->paint = paint;
         window->paint_handle = PAINT_TAG | ++guest->gui->serial;
         return (int64_t)window->paint_handle;
     }
