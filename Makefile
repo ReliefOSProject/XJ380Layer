@@ -23,7 +23,7 @@ quiet := $(if $(filter 1,$(V)),,quiet_)
 Q := $(if $(filter 1,$(V)),,@)
 export quiet Q
 
-.PHONY: all fetch install check FORCE
+.PHONY: all fetch fetch-check install check FORCE
 all: $(blink_archive) $(output)/scripts/basic/fixdep
 	+$(Q)$(MAKE) --no-print-directory -rR -C '$(output)' \
 	    -f '$(project)/support/kbuild.mk' -f '$(kbuild)/scripts/Makefile.build' \
@@ -39,6 +39,9 @@ all: $(blink_archive) $(output)/scripts/basic/fixdep
 
 fetch:
 	$(Q)sh '$(project)/support/fetch.sh' '$(project)' '$(output)'
+
+fetch-check:
+	$(Q)sh '$(project)/support/fetch.sh' '$(project)' '$(output)' --verify-only
 
 $(blink)/config.h:
 	$(Q)test -f '$(blink)/configure' || { echo 'Run make fetch first' >&2; exit 1; }
