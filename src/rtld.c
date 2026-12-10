@@ -192,7 +192,16 @@ static int library_image(struct guest *guest, const struct module *from, const c
                 return error;
         }
     }
-    return library_from(guest, "/system/lib", name, path, image, size);
+    int error = library_from(guest, "/system/lib", name, path, image, size);
+    if (error != -ENOENT || strcmp(name, "libxapi.so.1"))
+        return error;
+    extern const unsigned char bundle_xapi[], bundle_xapi_end[];
+    *size = (uintptr_t)bundle_xapi_end - (uintptr_t)bundle_xapi;
+    *image = malloc(*size);
+    if (!*image)
+        return -ENOMEM;
+    memcpy(*image, bundle_xapi, *size);
+    return 0;
 }
 
 static int load_dependencies(struct guest *guest)
