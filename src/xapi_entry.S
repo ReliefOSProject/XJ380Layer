@@ -71,6 +71,7 @@ export_call xapi_WriteFile,              7424, 4
 export_call xapi_Mkdir,                  7425, 1
 export_call xapi_GetWindowSize,          7426, 3
 export_call xapi_OutputSerial,           7427, 1
+export_call xapi_SendAppMessage,         7429, 2
 export_call xapi_Sleep,                  7430, 1
 export_call xapi_CalcTextWidth,          7431, 2
 export_call xapi_DeleteButton,           7432, 2
@@ -95,6 +96,8 @@ export_call xapi_GetTimeNano,            7459, 0
 export_call xapi_PutSwitch,              7460, 5
 export_call xapi_SetSwitch,              7461, 3
 export_call xapi_DeleteSwitch,           7462, 2
+export_call xapi_SendNotification,       7465, 1
+export_call xapi_SetNotifyPrcor,         7466, 1
 export_call xapi_LoadPicture,            7463, 4
 export_call xapi_PutVerticalScrollBar,   7467, 6
 export_call xapi_PutHorizontalScrollBar, 7468, 6
@@ -107,6 +110,7 @@ export_call xapi_AnimationStart,         7487, 2
 export_call xapi_AnimationControl,       7488, 2
 export_call xapi_AnimationQuery,         7489, 2
 export_call xapi_AnimationRelease,       7490, 1
+export_call xapi_HighlightNotice,        7491, 2
 export_call xapi_GetCurrentPermissions,  7497, 1
 export_call xapi_SpawnInherited,         7499, 2
 export_call xapi_QueryFileAccess,        7500, 2

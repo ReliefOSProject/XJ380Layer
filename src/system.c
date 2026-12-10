@@ -191,14 +191,25 @@ int64_t system_call(struct guest *guest, uint64_t number, const uint64_t a[6])
     case 7418:
         return console_input(guest, a[0], 1024, true);
     case 7430: {
-        struct timespec duration = {.tv_sec = (time_t)(a[0] / 1000), .tv_nsec = (long)(a[0] % 1000) * 1000000};
-        if (guest->gui && !guest->call_depth && !guest->active_thread)
-            gui_poll(guest);
-        if (guest->gui && duration.tv_sec > 0) {
-            duration.tv_sec = 0;
-            duration.tv_nsec = 16000000;
-        }
-        return nanosleep(&duration, NULL) < 0 ? -errno : 0;
+        uint64_t start = ticks();
+        uint64_t duration = a[0] > (UINT64_MAX - start) / 1000000 ?
+            UINT64_MAX - start : a[0] * 1000000;
+        uint64_t deadline = start + duration;
+        do {
+            bool pump = guest->gui && !guest->call_depth && !guest->active_thread;
+            if (pump)
+                gui_poll(guest);
+            uint64_t now = ticks();
+            if (now >= deadline)
+                break;
+            uint64_t left = deadline - now;
+            if (pump && left > 16000000)
+                left = 16000000;
+            struct timespec wait = {.tv_sec = left / 1000000000, .tv_nsec = left % 1000000000};
+            if (nanosleep(&wait, NULL) < 0)
+                return -errno;
+        } while (guest->gui);
+        return 0;
     }
     case 7433: {
         time_t now = time(NULL);

@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -28,6 +29,9 @@ enum {
     CONTROL_LIMIT = 192,
     RETURN_TEXT_LIMIT = 256,
     ANIMATION_LIMIT = 64,
+    NOTIFICATION_LIMIT = 3,
+    NOTICE_WIDTH = 364,
+    NOTICE_HEIGHT = 126,
     ANIMATION_PENDING = 0,
     ANIMATION_RUNNING,
     ANIMATION_PAUSED,
@@ -98,6 +102,14 @@ struct window {
     uint64_t paste_control;
 };
 
+struct notification {
+    Window window;
+    cairo_surface_t *output, *icon;
+    uint64_t id, key, expires, action[2];
+    unsigned style;
+    char title[256], text[1025], label[2][96];
+};
+
 struct gui {
     Display *display;
     XIM input;
@@ -112,6 +124,8 @@ struct gui {
     uint64_t animation_update;
     struct animation animations[ANIMATION_LIMIT];
     struct window *windows[WINDOW_LIMIT];
+    uint64_t notification_callback, notification_serial;
+    struct notification notices[NOTIFICATION_LIMIT];
 };
 
 static struct window *by_handle(struct gui *gui, uint64_t handle)
@@ -285,6 +299,17 @@ static void destroy_window(struct guest *guest, struct gui *gui, struct window *
     free(window);
 }
 
+static void close_notification(struct gui *gui, struct notification *notice)
+{
+    if (!notice->id)
+        return;
+    if (notice->icon)
+        cairo_surface_destroy(notice->icon);
+    cairo_surface_destroy(notice->output);
+    XDestroyWindow(gui->display, notice->window);
+    *notice = (struct notification){0};
+}
+
 void gui_close(struct guest *guest, int fork_child)
 {
     struct gui *gui = guest->gui;
@@ -299,6 +324,8 @@ void gui_close(struct guest *guest, int fork_child)
     for (size_t i = 0; i < WINDOW_LIMIT; i++)
         if (gui->windows[i])
             destroy_window(guest, gui, gui->windows[i]);
+    for (size_t i = 0; i < NOTIFICATION_LIMIT; i++)
+        close_notification(gui, &gui->notices[i]);
     if (gui->input)
         XCloseIM(gui->input);
     XCloseDisplay(gui->display);
@@ -502,7 +529,7 @@ static void deliver(struct guest *guest, struct window *window, uint64_t type, u
         guest_call(guest, window->callback, (const uint64_t[]){type, hi, lo, 0, 0, 0});
 }
 
-static uint64_t animation_time(void)
+static uint64_t monotonic_ms(void)
 {
     struct timespec now;
     if (clock_gettime(CLOCK_MONOTONIC, &now) != 0)
@@ -546,7 +573,7 @@ static void animation_frame(struct gui *gui, struct animation *animation, uint64
 
 static void animations_poll(struct guest *guest, struct gui *gui)
 {
-    uint64_t now = animation_time();
+    uint64_t now = monotonic_ms();
     if (now - gui->animation_update >= 16) {
         gui->animation_update = now;
         for (size_t i = 0; i < ANIMATION_LIMIT; i++) {
@@ -606,7 +633,7 @@ static int animation_start(struct guest *guest, struct gui *gui, uint64_t input,
         .desc = desc,
         .frame = {.size = sizeof(animation->frame), .version = 1, .count = desc.count,
                   .handle = handle, .tag = desc.tag},
-        .start = animation_time() + desc.delay,
+        .start = monotonic_ms() + desc.delay,
     };
     memcpy(animation->frame.values, desc.from, sizeof(desc.from));
     return 0;
@@ -640,7 +667,7 @@ static int animation_call(struct guest *guest, uint64_t number, const uint64_t a
     }
     if (a->frame.state >= ANIMATION_COMPLETE)
         return -EALREADY;
-    uint64_t now = animation_time();
+    uint64_t now = monotonic_ms();
     switch (args[1]) {
     case 1:
         if (!a->paused) {
@@ -1146,11 +1173,218 @@ static void on_button(struct guest *guest, struct window *window, XButtonEvent *
     }
 }
 
+static GdkPixbuf *load_picture(struct guest *guest, uint64_t path_address);
+static cairo_surface_t *image_surface(GdkPixbuf *picture);
+
+static void notice_text(cairo_t *cr, const char *text, int x, int y, int width,
+                        int size, int lines, bool bold)
+{
+    PangoLayout *layout = text_layout(cr, text, size, bold ? 3 : 0);
+    pango_layout_set_width(layout, width * PANGO_SCALE);
+    pango_layout_set_height(layout, -lines);
+    pango_layout_set_wrap(layout, PANGO_WRAP_WORD_CHAR);
+    pango_layout_set_ellipsize(layout, PANGO_ELLIPSIZE_END);
+    color(cr, 0x1e293b, false);
+    cairo_move_to(cr, x, y);
+    pango_cairo_show_layout(cr, layout);
+    g_object_unref(layout);
+}
+
+static void draw_notification(struct notification *notice)
+{
+    static const uint32_t accent[] = {0x64748b, 0x326caf, 0x27834d, 0xa26322, 0xa63836, 0x326caf};
+    cairo_t *cr = cairo_create(notice->output);
+    color(cr, 0xf6f8fb, false);
+    cairo_paint(cr);
+    color(cr, accent[notice->style], false);
+    cairo_rectangle(cr, 0, 0, 4, NOTICE_HEIGHT);
+    cairo_fill(cr);
+    int text_x = 16;
+    if (notice->icon) {
+        cairo_save(cr);
+        cairo_translate(cr, 14, 14);
+        cairo_scale(cr, 28. / cairo_image_surface_get_width(notice->icon),
+                        28. / cairo_image_surface_get_height(notice->icon));
+        cairo_set_source_surface(cr, notice->icon, 0, 0);
+        cairo_paint(cr);
+        cairo_restore(cr);
+        text_x = 51;
+    }
+    notice_text(cr, notice->title, text_x, 11, 315 - text_x, 15, 1, true);
+    notice_text(cr, notice->text, text_x, 36, NOTICE_WIDTH - text_x - 16, 13, 3, false);
+    color(cr, 0x475569, false);
+    cairo_set_line_width(cr, 1.5);
+    cairo_move_to(cr, 337, 14);
+    cairo_line_to(cr, 346, 23);
+    cairo_move_to(cr, 346, 14);
+    cairo_line_to(cr, 337, 23);
+    cairo_stroke(cr);
+    for (unsigned i = 0; i < 2; i++) {
+        if (!notice->label[i][0])
+            continue;
+        int x = 14 + i * 174;
+        color(cr, 0xdbe6f3, false);
+        cairo_rectangle(cr, x, 93, 162, 25);
+        cairo_fill(cr);
+        notice_text(cr, notice->label[i], x + 7, 98, 148, 13, 1, false);
+    }
+    cairo_destroy(cr);
+    cairo_surface_flush(notice->output);
+}
+
+static void expire_notifications(struct gui *gui)
+{
+    uint64_t now = monotonic_ms();
+    for (size_t i = 0; i < NOTIFICATION_LIMIT; i++) {
+        if (gui->notices[i].id && gui->notices[i].expires <= now)
+            close_notification(gui, &gui->notices[i]);
+    }
+}
+
+static bool on_notification(struct guest *guest, XEvent *event)
+{
+    struct gui *gui = guest->gui;
+    for (size_t i = 0; i < NOTIFICATION_LIMIT; i++) {
+        struct notification *notice = &gui->notices[i];
+        if (!notice->id || notice->window != event->xany.window)
+            continue;
+        if (event->type == Expose && !event->xexpose.count)
+            draw_notification(notice);
+        if (event->type == ButtonRelease && event->xbutton.button == Button1) {
+            int x = event->xbutton.x, y = event->xbutton.y;
+            bool close = x >= 326 && y < 33;
+            unsigned index = x >= 188;
+            int left = 14 + index * 174;
+            bool action = y >= 93 && y < 118 && x >= left && x < left + 162 &&
+                notice->label[index][0];
+            if (close || action) {
+                uint64_t args[6] = {notice->id, action ? notice->action[index] : 0};
+                close_notification(gui, notice);
+                if (action && gui->notification_callback)
+                    guest_call(guest, gui->notification_callback, args);
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+static int64_t post_notification(struct guest *guest, uint64_t number, const uint64_t a[6])
+{
+    struct {
+        uint64_t key, title, text, style, icon, first, first_id, second, second_id;
+    } request = {.title = a[0], .text = a[1], .style = 1};
+    struct notification next = {0};
+    int error = 0;
+    if (number == 7465)
+        error = guest_read(guest, &request, a[0], sizeof(request));
+    if (error)
+        return error;
+    if (number == 7491) {
+        static const unsigned styles[] = {0, 1, 1, 4, 3, 2};
+        if (!a[0] || a[0] >= sizeof(styles) / sizeof(styles[0]))
+            return -EINVAL;
+        if (a[0] == 3 || a[0] == 4)
+            return -EACCES;
+        request.title = 0;
+        request.style = styles[a[0]];
+    }
+    if (request.style > 5)
+        return -EINVAL;
+    if (request.title)
+        error = guest_string(guest, request.title, next.title, sizeof(next.title));
+    if (!error)
+        error = guest_string(guest, request.text, next.text, sizeof(next.text));
+    if (!error && request.first)
+        error = guest_string(guest, request.first, next.label[0], sizeof(next.label[0]));
+    if (!error && request.second)
+        error = guest_string(guest, request.second, next.label[1], sizeof(next.label[1]));
+    if (error)
+        return error;
+    if ((!next.title[0] && !next.text[0]) ||
+        ((next.label[0][0] || next.label[1][0]) &&
+         (!guest->gui || !guest->gui->notification_callback)))
+        return -EINVAL;
+    error = connect_display(guest);
+    if (error)
+        return error == -ENODEV ? 0 : error;
+
+    struct gui *gui = guest->gui;
+    expire_notifications(gui);
+    size_t index = 0;
+    for (size_t i = 0; i < NOTIFICATION_LIMIT; i++) {
+        struct notification *notice = &gui->notices[i];
+        if (request.key && notice->id && notice->key == request.key) {
+            index = i;
+            next.id = notice->id;
+            break;
+        }
+        if (notice->id < gui->notices[index].id)
+            index = i;
+    }
+    Display *display = gui->display;
+    int screen = DefaultScreen(display);
+    int x = DisplayWidth(display, screen) - NOTICE_WIDTH - 20;
+    int y = DisplayHeight(display, screen) - 56 - (index + 1) * (NOTICE_HEIGHT + 8);
+    if (next.id) {
+        next.window = gui->notices[index].window;
+        next.output = gui->notices[index].output;
+    } else {
+        XSetWindowAttributes attrs = {.override_redirect = True, .event_mask = ExposureMask | ButtonReleaseMask};
+        next.window = XCreateWindow(display, RootWindow(display, screen), x > 0 ? x : 0, y > 0 ? y : 0,
+            NOTICE_WIDTH, NOTICE_HEIGHT, 0, CopyFromParent, InputOutput, CopyFromParent,
+            CWOverrideRedirect | CWEventMask, &attrs);
+        next.output = cairo_xlib_surface_create(display, next.window, DefaultVisual(display, screen),
+            NOTICE_WIDTH, NOTICE_HEIGHT);
+        if (cairo_surface_status(next.output)) {
+            cairo_surface_destroy(next.output);
+            XDestroyWindow(display, next.window);
+            return -ENOMEM;
+        }
+        close_notification(gui, &gui->notices[index]);
+        next.id = ++gui->notification_serial;
+    }
+    if (gui->notices[index].icon)
+        cairo_surface_destroy(gui->notices[index].icon);
+    if (request.icon) {
+        GdkPixbuf *image = load_picture(guest, request.icon);
+        if (image) {
+            next.icon = image_surface(image);
+            g_object_unref(image);
+        }
+    }
+    next.key = request.key;
+    next.style = request.style;
+    next.expires = monotonic_ms() + 10000;
+    next.action[0] = request.first_id;
+    next.action[1] = request.second_id;
+    if (!next.title[0])
+        snprintf(next.title, sizeof(next.title), "%s", guest->task.name);
+    XStoreName(display, next.window, next.title);
+    gui->notices[index] = next;
+    XMapRaised(display, next.window);
+    draw_notification(&gui->notices[index]);
+    XFlush(display);
+    return number == 7465 ? (int64_t)next.id : 0;
+}
+
+static int notification_callback(struct guest *guest, uint64_t address)
+{
+    if (address && guest_check(guest, address, 1, PROT_EXEC))
+        return -EFAULT;
+    int error = connect_display(guest);
+    if (error)
+        return error == -ENODEV ? 0 : error;
+    guest->gui->notification_callback = address;
+    return 0;
+}
+
 void gui_poll(struct guest *guest)
 {
     struct gui *gui = guest->gui;
     if (!gui)
         return;
+    expire_notifications(gui);
     animations_poll(guest, gui);
     if (guest->gui != gui)
         return;
@@ -1164,6 +1398,8 @@ void gui_poll(struct guest *guest)
     for (int budget = 8; budget > 0 && guest->gui == gui && XPending(gui->display); budget--) {
         XEvent event;
         XNextEvent(gui->display, &event);
+        if (on_notification(guest, &event))
+            continue;
         if (event.type == SelectionRequest) {
             selection_reply(gui, &event.xselectionrequest);
             continue;
@@ -1824,6 +2060,10 @@ int64_t gui_call(struct guest *guest, uint64_t number, const uint64_t a[6])
     switch (number) {
     case 7392:
         return open_window(guest, a[0], a[1]);
+    case 7429: case 7465: case 7491:
+        return post_notification(guest, number, a);
+    case 7466:
+        return notification_callback(guest, a[0]);
     case 7431: {
         char text[8192];
         int error = guest_string(guest, a[0], text, sizeof(text));
