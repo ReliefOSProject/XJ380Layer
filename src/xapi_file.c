@@ -200,9 +200,11 @@ int64_t xapi_file_call(struct guest *guest, uint64_t number, const uint64_t a[6]
     default:
         break;
     }
-    error = volume_stat(&guest->volume, path, &node);
-    if (error)
-        return error;
+    if (number == 7423) {
+        error = volume_stat(&guest->volume, path, &node);
+        if (error)
+            return error;
+    }
     if ((int64_t)a[3] < 0)
         return -EINVAL;
     if (!a[2])
@@ -220,9 +222,8 @@ int64_t xapi_file_call(struct guest *guest, uint64_t number, const uint64_t a[6]
                 result = error;
         }
     } else {
-        int64_t position = (int64_t)a[3];
         error = guest_read(guest, buffer, a[1], count);
-        result = error ? error : volume_write(&guest->volume, node.id, buffer, count, &position, false);
+        result = error ? error : volume_write_path(&guest->volume, path, buffer, count, (int64_t)a[3]);
     }
     free(buffer);
     return result;

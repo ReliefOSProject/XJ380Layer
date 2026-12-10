@@ -417,13 +417,10 @@ static int insert_node(struct volume *volume, const char *path, unsigned mode)
     return finish(stmt);
 }
 
-int volume_create(struct volume *volume, const char *path, unsigned mode, bool exclusive,
-                  struct node *node)
+static int find_or_create(struct volume *volume, const char *path, unsigned mode, bool exclusive,
+                          struct node *node)
 {
-    int error = exec_sql(volume, "BEGIN IMMEDIATE");
-    if (error)
-        return error;
-    error = volume_stat(volume, path, node);
+    int error = volume_stat(volume, path, node);
     if (error == -ENOENT) {
         error = check_parent(volume, path);
         if (!error)
@@ -433,7 +430,16 @@ int volume_create(struct volume *volume, const char *path, unsigned mode, bool e
     } else if (!error && exclusive) {
         error = -EEXIST;
     }
-    return transaction_end(volume, error);
+    return error;
+}
+
+int volume_create(struct volume *volume, const char *path, unsigned mode, bool exclusive,
+                  struct node *node)
+{
+    int error = exec_sql(volume, "BEGIN IMMEDIATE");
+    if (error)
+        return error;
+    return transaction_end(volume, find_or_create(volume, path, mode, exclusive, node));
 }
 
 static int directory_empty(struct volume *volume, const char *path)
@@ -629,24 +635,17 @@ ssize_t volume_read(struct volume *volume, int64_t id, void *data, size_t length
     return result;
 }
 
-ssize_t volume_write(struct volume *volume, int64_t id, const void *data, size_t length,
-                     int64_t *offset, bool append)
+static int write_node(struct volume *volume, const struct node *node, const void *data,
+                      size_t length, int64_t start)
 {
-    if (*offset < 0)
-        return -EINVAL;
-    if (!length)
-        return 0;
-    int error = exec_sql(volume, "BEGIN IMMEDIATE");
-    if (error)
-        return error;
-    struct node node = {0};
-    error = volume_fstat(volume, id, &node);
-    if (!error && !S_ISREG(node.mode))
-        error = -EISDIR;
-    int64_t start = append ? node.size : *offset;
-    if (!error && (start > XJ_FILE_LIMIT || length > (size_t)(XJ_FILE_LIMIT - start)))
-        error = -EFBIG;
-    if (!error && start + (int64_t)length > node.size)
+    if (!S_ISREG(node->mode))
+        return -EISDIR;
+    if (start > XJ_FILE_LIMIT || length > (size_t)(XJ_FILE_LIMIT - start))
+        return -EFBIG;
+
+    int64_t id = node->id;
+    int error = 0;
+    if (start + (int64_t)length > node->size)
         error = resize_node(volume, id, start + (int64_t)length);
     sqlite3_blob *blob = NULL;
     if (!error)
@@ -664,11 +663,50 @@ ssize_t volume_write(struct volume *volume, int64_t id, const void *data, size_t
         sqlite3_bind_int64(stmt, 1, id);
         error = finish(stmt);
     }
+    return error;
+}
+
+ssize_t volume_write(struct volume *volume, int64_t id, const void *data, size_t length,
+                     int64_t *offset, bool append)
+{
+    if (*offset < 0)
+        return -EINVAL;
+    if (!length)
+        return 0;
+    int error = exec_sql(volume, "BEGIN IMMEDIATE");
+    if (error)
+        return error;
+    struct node node;
+    error = volume_fstat(volume, id, &node);
+    int64_t start = *offset;
+    if (!error) {
+        if (append)
+            start = node.size;
+        error = write_node(volume, &node, data, length, start);
+    }
     error = transaction_end(volume, error);
     if (error)
         return error;
     *offset = start + (int64_t)length;
     return (ssize_t)length;
+}
+
+ssize_t volume_write_path(struct volume *volume, const char *path, const void *data,
+                          size_t length, int64_t offset)
+{
+    if (offset < 0)
+        return -EINVAL;
+    if (!length)
+        return 0;
+    int error = exec_sql(volume, "BEGIN IMMEDIATE");
+    if (error)
+        return error;
+    struct node node;
+    error = find_or_create(volume, path, S_IFREG | 0644, false, &node);
+    if (!error)
+        error = write_node(volume, &node, data, length, offset);
+    error = transaction_end(volume, error);
+    return error ? error : (ssize_t)length;
 }
 
 int volume_image(struct volume *volume, const char *path, void **image, size_t *size)

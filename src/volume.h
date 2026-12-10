@@ -42,6 +42,7 @@ int volume_list(struct volume *, const char *path, volume_entry, void *);
 int volume_resize(struct volume *, int64_t id, int64_t size);
 ssize_t volume_read(struct volume *, int64_t id, void *data, size_t length, int64_t offset);
 ssize_t volume_write(struct volume *, int64_t id, const void *data, size_t length, int64_t *offset, bool append);
+ssize_t volume_write_path(struct volume *, const char *path, const void *data, size_t length, int64_t offset);
 int volume_image(struct volume *, const char *path, void **image, size_t *size);
 int volume_replace(struct volume *, const char *path, const void *data, size_t size, unsigned mode);
 int volume_clipboard(struct volume *, void **data, size_t *size, uint64_t *revision);
