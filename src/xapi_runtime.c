@@ -13,6 +13,10 @@
 #include <time.h>
 #include <unistd.h>
 
+/* These names are ELF exports even if the build headers provide macros. */
+#undef strchr
+#undef strrchr
+#undef memchr
 #undef errno
 int errno;
 char **environ;
