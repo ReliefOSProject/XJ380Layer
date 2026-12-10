@@ -94,19 +94,20 @@ static int seed_bundle(struct volume *volume)
 {
     int revision = 0;
     int error = bundle_revision(volume, &revision);
-    if (error || revision >= 1)
+    if (error || revision >= 2)
         return error;
     error = exec_sql(volume, "BEGIN IMMEDIATE");
     if (error)
         return error;
     error = bundle_revision(volume, &revision);
-    if (error || revision >= 1)
+    if (error || revision >= 2)
         return transaction_end(volume, error);
 
     error = exec_sql(volume,
         "INSERT OR IGNORE INTO nodes(path,mode) VALUES"
         " ('/apps/system/fmanager',16877),('/apps/system/shell',16877),"
-        " ('/system/resources/image',16877),('/system/resources/icon',16877);");
+        " ('/system/resources/image',16877),('/system/resources/icon',16877),"
+        " ('/system/resources/svg',16877);");
 
     static const struct {
         const char *path;
@@ -119,7 +120,7 @@ static int seed_bundle(struct volume *volume)
         {"/system/resources/icon/folder.png", bundle_folder_icon, bundle_folder_icon_end, S_IFREG | 0644},
         {"/system/resources/icon/terminal.png", bundle_terminal_icon, bundle_terminal_icon_end, S_IFREG | 0644},
     };
-    for (size_t i = 0; !error && i < sizeof(assets) / sizeof(*assets); i++) {
+    for (size_t i = 0; !error && revision == 0 && i < sizeof(assets) / sizeof(*assets); i++) {
         sqlite3_stmt *stmt;
         error = prepare(volume, &stmt, "INSERT OR IGNORE INTO nodes(path,mode,data) VALUES(?,?,?)");
         if (!error) {
@@ -132,7 +133,7 @@ static int seed_bundle(struct volume *volume)
         }
     }
     if (!error)
-        error = exec_sql(volume, "PRAGMA user_version=1");
+        error = exec_sql(volume, "PRAGMA user_version=2");
     return transaction_end(volume, error);
 }
 

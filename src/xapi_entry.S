@@ -85,6 +85,8 @@ export_call xapi_Run,                    7439, 1
 export_call xapi_GetPicSize,              7440, 3
 export_call xapi_MapMemory,              7443, 3
 export_call xapi_Rmdir,                  7444, 1
+export_call xapi_DrawSvg,                7446, 6
+export_call xapi_DrawFA,                 7447, 6
 export_call xapi_GetTaskList,            7448, 2
 export_call xapi_KillProcess,            7449, 1
 export_call xapi_FileDialog,             7450, 5

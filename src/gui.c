@@ -11,6 +11,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <gdk-pixbuf/gdk-pixbuf.h>
+#include <librsvg/rsvg.h>
 #include <math.h>
 #include <pango/pangocairo.h>
 #include <poll.h>
@@ -1746,6 +1747,98 @@ static int64_t draw_picture(struct guest *guest, cairo_t *cr, const uint64_t a[6
     return 0;
 }
 
+static RsvgHandle *load_svg(struct guest *guest, uint64_t address, bool named)
+{
+    enum { SVG_LIMIT = 2 * 1024 * 1024 };
+    void *data;
+    size_t size;
+    if (named) {
+        char name[XJ_NAME], path[XJ_PATH];
+        if (guest_string(guest, address, name, sizeof(name)) || !*name ||
+            strpbrk(name, "/\\:") || strstr(name, ".."))
+            return NULL;
+        snprintf(path, sizeof(path), "/system/resources/svg/%s.svg", name);
+        if (volume_image(&guest->volume, path, &data, &size))
+            return NULL;
+    } else {
+        data = malloc(SVG_LIMIT + 1);
+        if (!data)
+            return NULL;
+        size = guest_string(guest, address, data, SVG_LIMIT + 1) ? 0 : strlen(data);
+    }
+    // An in-memory document has no base URL for resolving external files.
+    RsvgHandle *svg = size && size <= SVG_LIMIT ? rsvg_handle_new_from_data(data, size, NULL) : NULL;
+    free(data);
+    return svg;
+}
+
+static double svg_aspect(RsvgHandle *svg)
+{
+    double width, height;
+    if (rsvg_handle_get_intrinsic_size_in_pixels(svg, &width, &height) && width > 0 && height > 0)
+        return height / width;
+    gboolean has_viewbox;
+    RsvgRectangle viewbox;
+    rsvg_handle_get_intrinsic_dimensions(svg, NULL, NULL, NULL, NULL, &has_viewbox, &viewbox);
+    return has_viewbox && viewbox.width > 0 ? viewbox.height / viewbox.width : 0;
+}
+
+static void invert_svg(cairo_surface_t *surface)
+{
+    cairo_surface_flush(surface);
+    int width = cairo_image_surface_get_width(surface), height = cairo_image_surface_get_height(surface);
+    int stride = cairo_image_surface_get_stride(surface);
+    unsigned char *data = cairo_image_surface_get_data(surface);
+    for (int y = 0; y < height; y++) {
+        uint32_t *row = (uint32_t *)(data + y * stride);
+        for (int x = 0; x < width; x++) {
+            uint32_t pixel = row[x];
+            unsigned alpha = pixel >> 24;
+            // Cairo stores premultiplied RGB, so the inverted components are A - C.
+            row[x] = (pixel & 0xff000000) |
+                ((alpha - ((pixel >> 16) & 255)) << 16) |
+                ((alpha - ((pixel >> 8) & 255)) << 8) |
+                (alpha - (pixel & 255));
+        }
+    }
+    cairo_surface_mark_dirty(surface);
+}
+
+static int draw_svg(struct guest *guest, cairo_t *cr, cairo_surface_t *surface,
+                    const uint64_t a[6], bool named)
+{
+    int x = (int32_t)a[1], y = (int32_t)a[2];
+    unsigned width = (uint32_t)a[3];
+    int right = cairo_image_surface_get_width(surface), bottom = cairo_image_surface_get_height(surface);
+    if (!width || x < 0 || x >= right || y < 0 || y >= bottom)
+        return -1;
+    if (width > (unsigned)(right - x))
+        width = right - x;
+    RsvgHandle *svg = load_svg(guest, a[4], named);
+    if (!svg)
+        return -1;
+    double height = fmax(1, round(width * svg_aspect(svg)));
+    int result = -1;
+    if (height <= INT32_MAX) {
+        RsvgRectangle viewport = {0, 0, width, height};
+        cairo_surface_t *pixels = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, width,
+                                                              fmin(height, bottom - y));
+        cairo_t *render = cairo_create(pixels);
+        if (!cairo_status(render) && rsvg_handle_render_document(svg, render, &viewport, NULL)) {
+            if (a[5])
+                invert_svg(pixels);
+            cairo_set_source_surface(cr, pixels, x, y);
+            cairo_paint(cr);
+            if (!cairo_status(cr))
+                result = (int)height;
+        }
+        cairo_destroy(render);
+        cairo_surface_destroy(pixels);
+    }
+    g_object_unref(svg);
+    return result;
+}
+
 static int64_t image_to_buffer(struct guest *guest, const uint64_t a[6])
 {
     if (!a[1] || a[1] > MAX_WIDTH || !a[2] || a[2] > MAX_HEIGHT)
@@ -1889,9 +1982,8 @@ static int64_t draw(struct guest *guest, cairo_surface_t *surface, uint64_t numb
     case 7419:
         result = draw_picture(guest, cr, a);
         break;
-    case 7447:
-        // Drawing a missing icon returns zero so the client can use its fallback.
-        result = 0;
+    case 7446: case 7447:
+        result = draw_svg(guest, cr, surface, a, number == 7447);
         break;
     default:
         result = -ENOSYS;
@@ -2223,13 +2315,13 @@ int64_t gui_call(struct guest *guest, uint64_t number, const uint64_t a[6])
     case 7393: case 7394: case 7395: case 7396: case 7397: case 7398: case 7399: case 7400:
     case 7401: case 7402: case 7403: case 7404: case 7405: case 7406: case 7407: case 7408:
     case 7409: case 7414: case 7415: case 7417: case 7419: case 7426: case 7436: case 7437:
-    case 7438: case 7447: case 7510:
+    case 7438: case 7446: case 7447: case 7510:
         break;
     default:
         return XJ_UNHANDLED;
     }
     if (!window)
-        return number == 7405 ? 0 : -EINVAL;
+        return number == 7405 ? 0 : number == 7446 || number == 7447 ? -1 : -EINVAL;
     cairo_surface_t *surface = window->paint_handle == a[0] ? window->paint : window->pixels;
     switch (number) {
     case 7393: {
