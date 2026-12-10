@@ -204,6 +204,7 @@ int guest_stage_exec(struct guest *guest, const char *path, char *const argv[], 
     guest->env_vector = next.env_vector;
     guest->brk_base = next.brk_base;
     guest->program_break = next.program_break;
+    task_register(guest, path);
     return 0;
 }
 
@@ -287,8 +288,10 @@ int guest_execute(const void *image, size_t size, char *const argv[], char *cons
         current_guest = guest;
         guest->cpu = g_machine = machine;
         result = guest_load(guest, image, size, argv[0], argv, env);
-        if (!result)
+        if (!result) {
+            task_register(guest, argv[0]);
             result = run_cpu(guest);
+        }
         threads_close(guest);
         FreeMachine(guest->cpu);
         g_machine = NULL;
@@ -302,6 +305,8 @@ out:
     rtld_close(guest);
     xapi_files_reset(guest);
     files_close(guest, false);
+    if (guest->task.pid)
+        volume_task_remove(&guest->volume, guest->task.pid);
     volume_close(&guest->volume);
     if (guest->vfork_pipe >= 0)
         close(guest->vfork_pipe);

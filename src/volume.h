@@ -24,7 +24,14 @@ struct node {
     unsigned mode;
 };
 
+struct volume_task {
+    pid_t pid, parent;
+    unsigned windows;
+    char name[32];
+};
+
 typedef int (*volume_entry)(void *, const char *, const struct node *);
+typedef int (*volume_task_entry)(void *, const struct volume_task *);
 
 int volume_open(struct volume *);
 void volume_close(struct volume *);
@@ -45,6 +52,10 @@ ssize_t volume_write(struct volume *, int64_t id, const void *data, size_t lengt
 ssize_t volume_write_path(struct volume *, const char *path, const void *data, size_t length, int64_t offset);
 int volume_image(struct volume *, const char *path, void **image, size_t *size);
 int volume_replace(struct volume *, const char *path, const void *data, size_t size, unsigned mode);
+int volume_task_set(struct volume *, const struct volume_task *);
+void volume_task_remove(struct volume *, pid_t);
+bool volume_task_alive(struct volume *, pid_t);
+int volume_tasks(struct volume *, size_t, volume_task_entry, void *);
 int volume_clipboard(struct volume *, void **data, size_t *size, uint64_t *revision);
 int64_t volume_set_clipboard(struct volume *, const void *data, size_t size);
 int volume_clear_clipboard(struct volume *, uint64_t revision);

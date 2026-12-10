@@ -84,6 +84,8 @@ export_call xapi_Run,                    7439, 1
 export_call xapi_GetPicSize,              7440, 3
 export_call xapi_MapMemory,              7443, 3
 export_call xapi_Rmdir,                  7444, 1
+export_call xapi_GetTaskList,            7448, 2
+export_call xapi_KillProcess,            7449, 1
 export_call xapi_RunArgs,                7451, 2
 export_call xapi_UserOobeRequired,       7452, 0
 export_call xapi_UserList,               7453, 2
@@ -99,6 +101,7 @@ export_call xapi_PutHorizontalScrollBar, 7468, 6
 export_call xapi_DeleteScrollBar,        7469, 2
 export_call xapi_SetScrollBarPosition,   7470, 3
 export_call xapi_SearchFile_freem,       7471, 2
+export_call xapi_GetSystemStats,         7472, 1
 export_call xapi_ImeSetContext,          7484, 1
 export_call xapi_AnimationStart,         7487, 2
 export_call xapi_AnimationControl,       7488, 2

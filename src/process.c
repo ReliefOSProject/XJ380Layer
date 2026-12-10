@@ -82,12 +82,15 @@ static int64_t fork_guest(struct guest *guest)
         terminal_reset(guest);
         memset(guest->children, 0, sizeof(guest->children));
         guest->parent_pid = parent;
+        guest->task.pid = 0;
     } else if (child > 0) {
         guest->children[slot] = child;
     }
     error = volume_reconnect(&guest->volume, child == 0);
     if (error)
         guest_exit(guest, 126);
+    if (!child)
+        task_register(guest, NULL);
     return child < 0 ? -saved : child;
 }
 

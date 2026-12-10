@@ -263,6 +263,7 @@ static void destroy_window(struct guest *guest, struct gui *gui, struct window *
         if (gui->windows[i] == window)
             gui->windows[i] = NULL;
     }
+    task_window(guest, -1);
     for (size_t i = 0; i < ANIMATION_LIMIT; i++) {
         struct animation *animation = &gui->animations[i];
         if (animation->frame.handle && animation->desc.window == window->handle &&
@@ -484,6 +485,7 @@ static int open_window(struct guest *guest, uint64_t out, uint64_t request)
     cairo_set_source_rgb(cr, 1, 1, 1);
     cairo_paint(cr);
     cairo_destroy(cr);
+    task_window(guest, 1);
     error = guest_write(guest, out, &window->handle, 8);
     if (error) {
         destroy_window(guest, gui, window);

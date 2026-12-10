@@ -241,12 +241,14 @@ int volume_open(struct volume *volume)
             " id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT UNIQUE, mode INTEGER NOT NULL,"
             " mtime INTEGER NOT NULL DEFAULT (CAST(strftime('%s','now') AS INTEGER)), data BLOB NOT NULL DEFAULT X'');"
             "CREATE TABLE IF NOT EXISTS clipboard (id INTEGER PRIMARY KEY, text BLOB NOT NULL);"
+            "CREATE TABLE IF NOT EXISTS tasks (pid INTEGER PRIMARY KEY, parent INTEGER, windows INTEGER, name TEXT);"
             "INSERT OR IGNORE INTO nodes(path,mode) VALUES"
             " ('/',16877),('/apps',16877),('/apps/system',16877),('/system',16877),"
             " ('/system/lib',16877),('/system/resources',16877),('/tmp',16895),"
             " ('/user',16832),('/users',16877),('/users/guest',16832),('/config',16877),"
             " ('/mnt',16877),('/dev',16877),('/proc',16877);"
             "DELETE FROM nodes WHERE path IS NULL;"
+            "DELETE FROM tasks;"
             "COMMIT");
         lock.l_type = F_RDLCK;
         if (!error && fcntl(volume->lock, F_SETLK, &lock) == -1)
@@ -254,6 +256,8 @@ int volume_open(struct volume *volume)
     }
     if (!error)
         error = exec_sql(volume, "CREATE TABLE IF NOT EXISTS clipboard_moves (revision INTEGER PRIMARY KEY);");
+    if (!error && !exclusive)
+        error = exec_sql(volume, "CREATE TABLE IF NOT EXISTS tasks (pid INTEGER PRIMARY KEY, parent INTEGER, windows INTEGER, name TEXT);");
     if (!error)
         error = seed_bundle(volume);
     if (error)
@@ -293,6 +297,78 @@ int volume_reconnect(struct volume *volume, bool fork_child)
     if (!error)
         error = sql_error(sqlite3_busy_timeout(volume->db, 8000));
     return error;
+}
+
+bool volume_task_alive(struct volume *volume, pid_t pid)
+{
+    if (pid == getpid())
+        return true;
+    // Byte zero protects the volume lifetime. Each guest process owns its
+    // PID's byte exclusively, and the OS releases it even on abnormal exit.
+    struct flock lock = {.l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = pid, .l_len = 1};
+    return pid > 0 && fcntl(volume->lock, F_GETLK, &lock) != -1 && lock.l_type != F_UNLCK &&
+        lock.l_pid == pid;
+}
+
+int volume_task_set(struct volume *volume, const struct volume_task *task)
+{
+    struct flock lock = {.l_type = F_WRLCK, .l_whence = SEEK_SET, .l_start = task->pid, .l_len = 1};
+    if (fcntl(volume->lock, F_SETLK, &lock) == -1)
+        return -errno;
+    sqlite3_stmt *stmt;
+    int error = prepare(volume, &stmt, "INSERT INTO tasks VALUES (?,?,?,?)"
+        " ON CONFLICT(pid) DO UPDATE SET parent=excluded.parent, windows=excluded.windows,"
+        " name=excluded.name");
+    if (!error) {
+        sqlite3_bind_int(stmt, 1, task->pid);
+        sqlite3_bind_int(stmt, 2, task->parent);
+        sqlite3_bind_int(stmt, 3, task->windows);
+        sqlite3_bind_text(stmt, 4, task->name, -1, SQLITE_STATIC);
+        error = finish(stmt);
+    }
+    return error;
+}
+
+void volume_task_remove(struct volume *volume, pid_t pid)
+{
+    sqlite3_stmt *stmt;
+    if (!prepare(volume, &stmt, "DELETE FROM tasks WHERE pid=?")) {
+        sqlite3_bind_int(stmt, 1, pid);
+        finish(stmt);
+    }
+}
+
+int volume_tasks(struct volume *volume, size_t capacity, volume_task_entry entry, void *context)
+{
+    sqlite3_stmt *stmt;
+    int error = prepare(volume, &stmt, "SELECT pid,parent,windows,name FROM tasks ORDER BY pid");
+    if (error)
+        return error;
+    size_t used = 0;
+    while (used < capacity) {
+        int rc = sqlite3_step(stmt);
+        if (rc == SQLITE_DONE)
+            break;
+        if (rc != SQLITE_ROW) {
+            error = sql_error(rc);
+            break;
+        }
+        struct volume_task task = {
+            .pid = sqlite3_column_int(stmt, 0),
+            .parent = sqlite3_column_int(stmt, 1),
+            .windows = sqlite3_column_int(stmt, 2),
+        };
+        const unsigned char *name = sqlite3_column_text(stmt, 3);
+        if (!name || !volume_task_alive(volume, task.pid))
+            continue;
+        snprintf(task.name, sizeof(task.name), "%s", name);
+        error = entry(context, &task);
+        if (error)
+            break;
+        used++;
+    }
+    sqlite3_finalize(stmt);
+    return error ? error : (int)used;
 }
 
 int volume_path(const char *cwd, const char *path, char out[XJ_PATH])

@@ -38,6 +38,7 @@ struct guest {
     int status;
     int trace;
     int parent_pid;
+    struct volume_task task;
     int vfork_pipe;
     int terminal_master;
     bool terminal_owner, terminal_child;
@@ -82,6 +83,9 @@ int guest_release(struct guest *guest, uint64_t addr, uint64_t bytes);
 int64_t system_call(struct guest *, uint64_t, const uint64_t[6]);
 int64_t memory_call(struct guest *, uint64_t, const uint64_t[6]);
 int64_t process_call(struct guest *, uint64_t, const uint64_t[6]);
+void task_register(struct guest *, const char *);
+void task_window(struct guest *, int);
+int64_t task_call(struct guest *, uint64_t, const uint64_t[6]);
 int64_t terminal_call(struct guest *, uint64_t, const uint64_t[6]);
 int terminal_pair(struct guest *, int pair[2]);
 void terminal_reset(struct guest *);

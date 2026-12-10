@@ -45,6 +45,8 @@ static int64_t dispatch(struct guest *guest, uint64_t number, const uint64_t arg
     if (result != XJ_UNHANDLED)
         return result;
     switch (number) {
+    case 7448: case 7449: case 7472:
+        return task_call(guest, number, args);
     case 7492:
         return clipboard_call(guest, args);
     case 7495:
