@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-#include "guest.h"
+#include "elf.h"
 #include "gui.h"
 
 #include <errno.h>
@@ -32,6 +32,8 @@ static int64_t dispatch(struct guest *guest, uint64_t number, const uint64_t arg
     if (result != XJ_UNHANDLED)
         return result;
     switch (number) {
+    case XJ_RTLD_FINI:
+        return rtld_finish(guest);
     case 60:
     case 231:
         guest_exit(guest, (int)args[0]);

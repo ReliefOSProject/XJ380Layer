@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-#include "guest.h"
+#include "elf.h"
 #include "gui.h"
 
 #include <errno.h>
@@ -119,12 +119,16 @@ int64_t guest_call(struct guest *guest, uint64_t address, const uint64_t a[6])
             return -ENOMEM;
     }
     const uint64_t sentinel = XJ_ADDRESS_LIMIT - 1;
-    uint64_t stack = guest->function_stack + CALL_STACK_SIZE - 8;
+    struct Machine *machine = guest->cpu;
+    uint64_t top = guest->call_depth ? (Get64(machine->sp) - 128) & ~UINT64_C(15)
+                                     : guest->function_stack + CALL_STACK_SIZE;
+    if (top < guest->function_stack + XJ_PAGE || top > guest->function_stack + CALL_STACK_SIZE)
+        return -EFAULT;
+    uint64_t stack = top - 8;
     int error = guest_write(guest, stack, &sentinel, 8);
     if (error)
         return error;
 
-    struct Machine *machine = guest->cpu;
     uint64_t ip = machine->ip;
     uint32_t flags = machine->flags, mxcsr = machine->mxcsr;
     struct MachineFpu fpu = machine->fpu;
@@ -139,8 +143,10 @@ int64_t guest_call(struct guest *guest, uint64_t address, const uint64_t a[6])
     Put64(machine->r8, a[4]);
     Put64(machine->r9, a[5]);
     machine->ip = address;
+    guest->call_depth++;
     while (machine->ip != sentinel)
         ExecuteInstruction(machine);
+    guest->call_depth--;
     int64_t result = (int64_t)Get64(machine->ax);
     machine->ip = ip;
     machine->flags = flags;
@@ -194,16 +200,17 @@ int guest_execute(const void *image, size_t size, char *const argv[], char *cons
     if (machine) {
         current_guest = guest;
         guest->cpu = g_machine = machine;
-        result = guest_load(guest, image, size, argv, env);
-        if (!result) {
-            machine->canhalt = true;
-            if (sigsetjmp(machine->onhalt, 1) == 0) {
+        machine->canhalt = true;
+        if (sigsetjmp(machine->onhalt, 1) == 0) {
+            result = guest_load(guest, image, size, argv, env);
+            if (!result) {
                 for (;;) {
                     gui_poll(guest);
                     for (unsigned i = 0; i < 4096; i++)
                         ExecuteInstruction(machine);
                 }
             }
+        } else {
             result = guest->status;
         }
         FreeMachine(machine);
@@ -213,6 +220,7 @@ int guest_execute(const void *image, size_t size, char *const argv[], char *cons
     }
 out:
     gui_close(guest, 0);
+    rtld_close(guest);
     xapi_files_reset(guest);
     files_close(guest, false);
     volume_close(&guest->volume);

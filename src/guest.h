@@ -9,6 +9,7 @@
 struct Machine;
 struct gui;
 struct file_view;
+struct rtld;
 
 enum {
     XJ_PAGE = 4096,
@@ -31,7 +32,9 @@ struct guest {
     int parent_pid;
     struct volume volume;
     struct gui *gui;
+    struct rtld *rtld;
     uint64_t function_stack;
+    unsigned call_depth;
     struct file_view *views;
     struct fd_entry fds[XJ_FDS];
     char cwd[XJ_PATH];

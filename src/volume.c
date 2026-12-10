@@ -557,7 +557,7 @@ static int resize_node(struct volume *volume, int64_t id, int64_t size)
         return size < 0 ? -EINVAL : -EFBIG;
     sqlite3_stmt *stmt;
     int error = prepare(volume, &stmt,
-        "UPDATE nodes SET data=CASE WHEN length(data)>=?1 THEN substr(data,1,?1)"
+        "UPDATE nodes SET data=CASE WHEN ?1=0 THEN X'' WHEN length(data)>=?1 THEN substr(data,1,?1)"
         " ELSE CAST(data||zeroblob(?1-length(data)) AS BLOB) END,mtime=CAST(strftime('%s','now') AS INTEGER) WHERE id=?2");
     if (error)
         return error;
