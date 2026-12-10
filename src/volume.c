@@ -12,6 +12,12 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#define NOW_SECONDS "CAST(strftime('%s','now') AS INTEGER)"
+#define CHANGE_TIME "ctime=" NOW_SECONDS ",ctime_ns=0"
+#define MODIFY_TIME "atime=coalesce(atime,mtime),mtime=" NOW_SECONDS ",mtime_ns=0," CHANGE_TIME
+#define NODE_COLUMNS "id,length(data),mode,coalesce(atime,mtime),atime_ns," \
+    "mtime,mtime_ns,coalesce(ctime,mtime),ctime_ns"
+
 static int sql_error(int code)
 {
     switch (code & 255) {
@@ -75,7 +81,7 @@ BUNDLE_ASSET(background);
 BUNDLE_ASSET(folder_icon);
 BUNDLE_ASSET(terminal_icon);
 
-static int bundle_revision(struct volume *volume, int *revision)
+static int volume_revision(struct volume *volume, int *revision)
 {
     sqlite3_stmt *stmt;
     int error = prepare(volume, &stmt, "PRAGMA user_version");
@@ -93,13 +99,13 @@ static int bundle_revision(struct volume *volume, int *revision)
 static int seed_bundle(struct volume *volume)
 {
     int revision = 0;
-    int error = bundle_revision(volume, &revision);
+    int error = volume_revision(volume, &revision);
     if (error || revision >= 2)
         return error;
     error = exec_sql(volume, "BEGIN IMMEDIATE");
     if (error)
         return error;
-    error = bundle_revision(volume, &revision);
+    error = volume_revision(volume, &revision);
     if (error || revision >= 2)
         return transaction_end(volume, error);
 
@@ -134,6 +140,27 @@ static int seed_bundle(struct volume *volume)
     }
     if (!error)
         error = exec_sql(volume, "PRAGMA user_version=2");
+    return transaction_end(volume, error);
+}
+
+static int migrate_file_times(struct volume *volume)
+{
+    int revision = 0;
+    int error = volume_revision(volume, &revision);
+    if (error || revision >= 3)
+        return error;
+    error = exec_sql(volume, "BEGIN IMMEDIATE");
+    if (error)
+        return error;
+    error = volume_revision(volume, &revision);
+    if (!error && revision < 3)
+        error = exec_sql(volume,
+            "ALTER TABLE nodes ADD COLUMN atime INTEGER;"
+            "ALTER TABLE nodes ADD COLUMN atime_ns INTEGER NOT NULL DEFAULT 0;"
+            "ALTER TABLE nodes ADD COLUMN mtime_ns INTEGER NOT NULL DEFAULT 0;"
+            "ALTER TABLE nodes ADD COLUMN ctime INTEGER;"
+            "ALTER TABLE nodes ADD COLUMN ctime_ns INTEGER NOT NULL DEFAULT 0;"
+            "PRAGMA user_version=3;");
     return transaction_end(volume, error);
 }
 
@@ -240,7 +267,7 @@ int volume_open(struct volume *volume)
             "BEGIN IMMEDIATE;"
             "CREATE TABLE IF NOT EXISTS nodes ("
             " id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT UNIQUE, mode INTEGER NOT NULL,"
-            " mtime INTEGER NOT NULL DEFAULT (CAST(strftime('%s','now') AS INTEGER)), data BLOB NOT NULL DEFAULT X'');"
+            " mtime INTEGER NOT NULL DEFAULT (" NOW_SECONDS "), data BLOB NOT NULL DEFAULT X'');"
             "CREATE TABLE IF NOT EXISTS clipboard (id INTEGER PRIMARY KEY, text BLOB NOT NULL);"
             "CREATE TABLE IF NOT EXISTS tasks (pid INTEGER PRIMARY KEY, parent INTEGER, windows INTEGER, name TEXT);"
             "INSERT OR IGNORE INTO nodes(path,mode) VALUES"
@@ -261,6 +288,8 @@ int volume_open(struct volume *volume)
         error = exec_sql(volume, "CREATE TABLE IF NOT EXISTS tasks (pid INTEGER PRIMARY KEY, parent INTEGER, windows INTEGER, name TEXT);");
     if (!error)
         error = seed_bundle(volume);
+    if (!error)
+        error = migrate_file_times(volume);
     if (error)
         volume_close(volume);
     return error;
@@ -412,8 +441,10 @@ static struct node read_node(sqlite3_stmt *stmt, int first)
     return (struct node){
         .id = sqlite3_column_int64(stmt, first),
         .size = sqlite3_column_int64(stmt, first + 1),
-        .time = sqlite3_column_int64(stmt, first + 2),
-        .mode = (unsigned)sqlite3_column_int(stmt, first + 3),
+        .mode = (unsigned)sqlite3_column_int(stmt, first + 2),
+        .access = {sqlite3_column_int64(stmt, first + 3), sqlite3_column_int(stmt, first + 4)},
+        .modify = {sqlite3_column_int64(stmt, first + 5), sqlite3_column_int(stmt, first + 6)},
+        .change = {sqlite3_column_int64(stmt, first + 7), sqlite3_column_int(stmt, first + 8)},
     };
 }
 
@@ -429,7 +460,7 @@ static int stat_row(sqlite3_stmt *stmt, struct node *node)
 int volume_stat(struct volume *volume, const char *path, struct node *node)
 {
     sqlite3_stmt *stmt;
-    int error = prepare(volume, &stmt, "SELECT id,length(data),mtime,mode FROM nodes WHERE path=?");
+    int error = prepare(volume, &stmt, "SELECT " NODE_COLUMNS " FROM nodes WHERE path=?");
     if (error)
         return error;
     bind_path(stmt, 1, path);
@@ -439,7 +470,7 @@ int volume_stat(struct volume *volume, const char *path, struct node *node)
 int volume_fstat(struct volume *volume, int64_t id, struct node *node)
 {
     sqlite3_stmt *stmt;
-    int error = prepare(volume, &stmt, "SELECT id,length(data),mtime,mode FROM nodes WHERE id=?");
+    int error = prepare(volume, &stmt, "SELECT " NODE_COLUMNS " FROM nodes WHERE id=?");
     if (error)
         return error;
     sqlite3_bind_int64(stmt, 1, id);
@@ -535,7 +566,7 @@ static int directory_empty(struct volume *volume, const char *path)
 static int unlink_node(struct volume *volume, int64_t id)
 {
     sqlite3_stmt *stmt;
-    int error = prepare(volume, &stmt, "UPDATE nodes SET path=NULL WHERE id=?");
+    int error = prepare(volume, &stmt, "UPDATE nodes SET path=NULL," CHANGE_TIME " WHERE id=?");
     if (error)
         return error;
     sqlite3_bind_int64(stmt, 1, id);
@@ -608,7 +639,9 @@ int volume_rename(struct volume *volume, const char *from, const char *to)
     }
     if (!error)
         error = prepare(volume, &stmt,
-            "UPDATE nodes SET path=?2||substr(path,length(?1)+1)"
+            "UPDATE nodes SET path=?2||substr(path,length(?1)+1),"
+            " ctime=CASE WHEN path=?1 THEN " NOW_SECONDS " ELSE ctime END,"
+            " ctime_ns=CASE WHEN path=?1 THEN 0 ELSE ctime_ns END"
             " WHERE path=?1 OR substr(path,1,length(?1)+1)=?1||'/'");
     if (!error) {
         bind_path(stmt, 1, from);
@@ -621,12 +654,37 @@ int volume_rename(struct volume *volume, const char *from, const char *to)
 int volume_mode(struct volume *volume, int64_t id, unsigned mode)
 {
     sqlite3_stmt *stmt;
-    int error = prepare(volume, &stmt, "UPDATE nodes SET mode=(mode & ~511)|? WHERE id=?");
+    int error = prepare(volume, &stmt, "UPDATE nodes SET mode=(mode & ~511)|?," CHANGE_TIME " WHERE id=?");
     if (error)
         return error;
     sqlite3_bind_int(stmt, 1, mode & 0777);
     sqlite3_bind_int64(stmt, 2, id);
     return finish(stmt);
+}
+
+int volume_set_times(struct volume *volume, int64_t id, const struct timespec times[2])
+{
+    struct timespec now;
+    if (clock_gettime(CLOCK_REALTIME, &now) < 0)
+        return -errno;
+    sqlite3_stmt *stmt;
+    int error = prepare(volume, &stmt,
+        "UPDATE nodes SET atime=coalesce(?1,atime,mtime),atime_ns=coalesce(?2,atime_ns),"
+        " mtime=coalesce(?3,mtime),mtime_ns=coalesce(?4,mtime_ns),ctime=?5,ctime_ns=?6 WHERE id=?7");
+    if (error)
+        return error;
+    for (int i = 0; i < 2; i++) {
+        if (times[i].tv_nsec == UTIME_OMIT)
+            continue;
+        const struct timespec *value = times[i].tv_nsec == UTIME_NOW ? &now : &times[i];
+        sqlite3_bind_int64(stmt, 2 * i + 1, value->tv_sec);
+        sqlite3_bind_int(stmt, 2 * i + 2, (int)value->tv_nsec);
+    }
+    sqlite3_bind_int64(stmt, 5, now.tv_sec);
+    sqlite3_bind_int(stmt, 6, (int)now.tv_nsec);
+    sqlite3_bind_int64(stmt, 7, id);
+    error = finish(stmt);
+    return !error && !sqlite3_changes(volume->db) ? -ENOENT : error;
 }
 
 int volume_list(struct volume *volume, const char *path, volume_entry entry, void *ctx)
@@ -639,7 +697,7 @@ int volume_list(struct volume *volume, const char *path, volume_entry entry, voi
     snprintf(prefix, sizeof(prefix), "%s%s", path, strcmp(path, "/") ? "/" : "");
     sqlite3_stmt *stmt;
     error = prepare(volume, &stmt,
-        "SELECT substr(path,length(?1)+1),id,length(data),mtime,mode FROM nodes"
+        "SELECT substr(path,length(?1)+1)," NODE_COLUMNS " FROM nodes"
         " WHERE substr(path,1,length(?1))=?1 AND length(path)>length(?1)"
         " AND instr(substr(path,length(?1)+1),'/')=0 ORDER BY path");
     if (error)
@@ -663,7 +721,7 @@ static int resize_node(struct volume *volume, int64_t id, int64_t size)
     sqlite3_stmt *stmt;
     int error = prepare(volume, &stmt,
         "UPDATE nodes SET data=CASE WHEN ?1=0 THEN X'' WHEN length(data)>=?1 THEN substr(data,1,?1)"
-        " ELSE CAST(data||zeroblob(?1-length(data)) AS BLOB) END,mtime=CAST(strftime('%s','now') AS INTEGER) WHERE id=?2");
+        " ELSE CAST(data||zeroblob(?1-length(data)) AS BLOB) END," MODIFY_TIME " WHERE id=?2");
     if (error)
         return error;
     sqlite3_bind_int64(stmt, 1, size);
@@ -735,7 +793,7 @@ static int write_node(struct volume *volume, const struct node *node, const void
 
     sqlite3_stmt *stmt;
     if (!error)
-        error = prepare(volume, &stmt, "UPDATE nodes SET mtime=CAST(strftime('%s','now') AS INTEGER) WHERE id=?");
+        error = prepare(volume, &stmt, "UPDATE nodes SET " MODIFY_TIME " WHERE id=?");
     if (!error) {
         sqlite3_bind_int64(stmt, 1, id);
         error = finish(stmt);
@@ -842,7 +900,7 @@ int volume_replace(struct volume *volume, const char *path, const void *data, si
 
     sqlite3_stmt *stmt;
     if (!error)
-        error = prepare(volume, &stmt, "UPDATE nodes SET data=?,mtime=CAST(strftime('%s','now') AS INTEGER) WHERE path=?");
+        error = prepare(volume, &stmt, "UPDATE nodes SET data=?," MODIFY_TIME " WHERE path=?");
     if (!error) {
         sqlite3_bind_blob(stmt, 1, data, (int)size, SQLITE_STATIC);
         bind_path(stmt, 2, path);

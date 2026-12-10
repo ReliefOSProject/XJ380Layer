@@ -455,8 +455,64 @@ static int file_stat(struct guest *guest, int fd, uint64_t path_addr, uint64_t d
     value.size = S_ISDIR(node.mode) ? XJ_PAGE : node.size;
     value.blocksize = XJ_PAGE;
     value.blocks = (value.size + 511) / 512;
-    value.access[0] = value.modify[0] = value.change[0] = node.time;
+    value.access[0] = node.access.tv_sec;
+    value.access[1] = node.access.tv_nsec;
+    value.modify[0] = node.modify.tv_sec;
+    value.modify[1] = node.modify.tv_nsec;
+    value.change[0] = node.change.tv_sec;
+    value.change[1] = node.change.tv_nsec;
     return guest_write(guest, dest, &value, sizeof(value));
+}
+
+static int file_set_times(struct guest *guest, int fd, uint64_t path_addr,
+                          uint64_t times_addr, uint64_t flags)
+{
+    if (flags & ~(uint64_t)(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW))
+        return -EINVAL;
+
+    struct timespec times[2] = {{0, UTIME_NOW}, {0, UTIME_NOW}};
+    if (times_addr) {
+        int error = guest_read(guest, times, times_addr, sizeof(times));
+        if (error)
+            return error;
+    }
+    for (size_t i = 0; i < 2; i++) {
+        long nanos = times[i].tv_nsec;
+        if (nanos != UTIME_NOW && nanos != UTIME_OMIT && (nanos < 0 || nanos >= 1000000000))
+            return -EINVAL;
+    }
+    if (times[0].tv_nsec == UTIME_OMIT && times[1].tv_nsec == UTIME_OMIT)
+        return 0;
+
+    struct node node;
+    int error;
+    char first = 0;
+    if (path_addr) {
+        error = guest_read(guest, &first, path_addr, 1);
+        if (error)
+            return error;
+        if (!first && !(flags & AT_EMPTY_PATH))
+            return -ENOENT;
+    } else if (flags || fd == AT_FDCWD) {
+        return flags ? -EINVAL : -EFAULT;
+    }
+
+    if (first) {
+        char path[XJ_PATH];
+        error = guest_path(guest, fd, path_addr, path);
+        if (!error)
+            error = volume_stat(&guest->volume, path, &node);
+    } else if (fd == AT_FDCWD) {
+        error = volume_stat(&guest->volume, guest->cwd, &node);
+    } else {
+        struct file *file = get_file(guest, fd);
+        if (!file)
+            return -EBADF;
+        if (!file->inode)
+            return -EOPNOTSUPP;
+        return volume_set_times(&guest->volume, file->inode, times);
+    }
+    return error ? error : volume_set_times(&guest->volume, node.id, times);
 }
 
 static int dup_fd(struct guest *guest, int fd, int requested, int first, int flags)
@@ -915,6 +971,8 @@ int64_t file_call(struct guest *guest, uint64_t number, const uint64_t a[6])
         return open_file(guest, fd, a[1], (int)a[2], (unsigned)a[3]);
     case 262:
         return a[1] ? file_stat(guest, fd, a[1], a[2], (int)a[3]) : -EFAULT;
+    case 280:
+        return file_set_times(guest, fd, a[1], a[2], a[3]);
     case 21: case 76: case 80: case 82: case 83: case 84: case 87: case 89: case 90:
     case 258: case 263: case 264: case 267: case 268: case 269: case 316: case 439:
         return path_change(guest, number, a);

@@ -39,6 +39,12 @@ done
 test -s "$xdg/xj380layer/volume.sqlite3"
 printf '%s\n' 'Concurrent append and restart persistence passed'
 
+"$compiler" -D_GNU_SOURCE -nostdlib -static -no-pie -fno-stack-protector -Wl,-Ttext=0x200000 \
+    -o "$output/tests/file-times.elf" "$src/file-times.c"
+"$output/src/xj380" "$output/tests/file-times.elf"
+"$output/src/xj380" "$output/tests/file-times.elf" read
+printf '%s\n' 'File timestamps persisted across launches with nanosecond precision'
+
 "$compiler" -nostdlib -static -no-pie -fno-stack-protector -Wl,-Ttext=0x200000 \
     -o "$output/tests/process.elf" "$src/process.c"
 "$output/src/xj380" --import "$output/tests/process.elf" /user/process.elf

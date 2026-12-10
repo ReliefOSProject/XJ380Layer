@@ -444,6 +444,11 @@ int fstat(int fd, struct stat *out)
     return checked(enter_syscall(5, fd, (uintptr_t)out, 0, 0, 0, 0));
 }
 
+int utimensat(int fd, const char *path, const struct timespec times[2], int flags)
+{
+    return checked(enter_syscall(280, fd, (uintptr_t)path, (uintptr_t)times, flags, 0, 0));
+}
+
 int unlink(const char *path)
 {
     return checked(enter_syscall(87, (uintptr_t)path, 0, 0, 0, 0, 0));
