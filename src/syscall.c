@@ -47,6 +47,8 @@ static int64_t dispatch(struct guest *guest, uint64_t number, const uint64_t arg
     switch (number) {
     case 7492:
         return clipboard_call(guest, args);
+    case 7495:
+        return audio_call(guest, args);
     case XJ_RTLD_FINI:
         return guest->active_thread ? -EINVAL : rtld_finish(guest);
     case 60:

@@ -13,6 +13,7 @@ HOSTCC ?= cc
 PKG_CONFIG ?= pkg-config
 FLTK_CONFIG ?= fltk-config
 gui_packages := x11 cairo pangocairo gdk-pixbuf-2.0 gio-2.0 json-c
+host_packages := $(gui_packages) alsa
 
 PREFIX ?= /usr
 BINDIR ?= $(PREFIX)/bin
@@ -32,8 +33,8 @@ all: $(blink_archive) $(output)/scripts/basic/fixdep
 	    KBUILD_CPPFLAGS='-D_GNU_SOURCE -I$(blink)' \
 	    KBUILD_CFLAGS='$(CFLAGS) -std=c11 -Wall -Wextra -Wformat=2 -pthread' \
 	    BLINK_ARCHIVE='$(blink_archive)' XJ_LDFLAGS='$(LDFLAGS)' \
-        GUI_CFLAGS="$$( $(PKG_CONFIG) --cflags $(gui_packages) )" \
-        GUI_LIBS="$$( $(PKG_CONFIG) --libs $(gui_packages) )" \
+        HOST_CFLAGS="$$( $(PKG_CONFIG) --cflags $(host_packages) )" \
+        HOST_LIBS="$$( $(PKG_CONFIG) --libs $(host_packages) )" \
         XJ_CXXFLAGS='$(CFLAGS) $(CXXFLAGS) -std=c++17 -Wall -Wextra -Wformat=2' \
         FLTK_CFLAGS="$$( $(FLTK_CONFIG) --cxxflags )" FLTK_LIBS="$$( $(FLTK_CONFIG) --ldflags )"
 

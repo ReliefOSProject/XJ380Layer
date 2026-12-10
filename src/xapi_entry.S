@@ -111,4 +111,34 @@ export_call xapi_RequestFileAccess,      7501, 2
 export_call xapi_WindowControl,          7510, 3
 export_call xapi_RunEnv,                 7520, 3
 
+.macro audio_call name, op
+    .global \name
+    .type \name,@function
+\name:
+    mov %rcx, %r8
+    mov %rdx, %r10
+    mov %rsi, %rdx
+    mov %rdi, %rsi
+    mov $\op, %edi
+    xor %r9d, %r9d
+    mov $7495, %eax
+    syscall
+    ret
+    .size \name, . - \name
+.endm
+
+audio_call xapi_AudioEnumDevices, 0
+audio_call xapi_AudioGetDeviceInfo, 1
+audio_call xapi_AudioOpen, 2
+audio_call xapi_AudioWrite, 3
+audio_call xapi_AudioRead, 4
+audio_call xapi_AudioControl, 5
+audio_call xapi_AudioQuery, 6
+audio_call xapi_AudioWait, 7
+audio_call xapi_AudioSetVolume, 8
+audio_call xapi_AudioSetMute, 9
+audio_call xapi_AudioClose, 10
+audio_call xapi_AudioGetDeviceSettings, 11
+audio_call xapi_AudioSetDeviceSettings, 12
+
 .section .note.GNU-stack,"",@progbits

@@ -8,6 +8,7 @@
 
 struct Machine;
 struct gui;
+struct audio;
 struct file_view;
 struct rtld;
 struct guest_thread;
@@ -44,6 +45,7 @@ struct guest {
     char terminal_input[XJ_TERMINAL_BYTES];
     struct volume volume;
     struct gui *gui;
+    struct audio *audio;
     struct rtld *rtld;
     uint64_t initializer[6];
     uint64_t env_vector;
@@ -84,6 +86,9 @@ int64_t terminal_call(struct guest *, uint64_t, const uint64_t[6]);
 int terminal_pair(struct guest *, int pair[2]);
 void terminal_reset(struct guest *);
 int64_t network_call(struct guest *, uint64_t, const uint64_t[6]);
+int64_t audio_call(struct guest *, const uint64_t[6]);
+bool audio_active(const struct guest *);
+void audio_close(struct guest *);
 int resolve_name(char *, char *, size_t);
 int64_t thread_call(struct guest *, uint64_t, const uint64_t[6]);
 void threads_run(struct guest *);
