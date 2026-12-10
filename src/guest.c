@@ -2,6 +2,7 @@
 #include "elf.h"
 #include "gui.h"
 #include "clipboard.h"
+#include "environment.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -251,7 +252,7 @@ static int run_cpu(struct guest *guest)
     }
 }
 
-int guest_execute(const void *image, size_t size, char *const argv[], char *const env[],
+int guest_execute(const void *image, size_t size, char *const argv[], char *const overrides[],
                   const struct run_options *options)
 {
     struct guest *guest = calloc(1, sizeof(*guest));
@@ -275,6 +276,9 @@ int guest_execute(const void *image, size_t size, char *const argv[], char *cons
         if (!result && !S_ISDIR(node.mode))
             result = -ENOTDIR;
     }
+    char **env = NULL;
+    if (!result)
+        result = environment_start(guest, overrides, &env);
     if (!result)
         result = files_init(guest);
     if (result)
@@ -290,6 +294,8 @@ int guest_execute(const void *image, size_t size, char *const argv[], char *cons
         current_guest = guest;
         guest->cpu = g_machine = machine;
         result = guest_load(guest, image, size, argv[0], argv, env);
+        free(env);
+        env = NULL;
         if (!result) {
             guest_signals_start();
             task_register(guest, argv[0]);
@@ -309,6 +315,8 @@ out:
     rtld_close(guest);
     xapi_files_reset(guest);
     files_close(guest, false);
+    free(env);
+    environment_close(guest);
     if (guest->task.pid)
         volume_task_remove(&guest->volume, guest->task.pid);
     volume_close(&guest->volume);

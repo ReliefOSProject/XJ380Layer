@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "guest.h"
 #include "gui.h"
+#include "environment.h"
 
 #include <errno.h>
 #include <poll.h>
@@ -240,6 +241,8 @@ int64_t system_call(struct guest *guest, uint64_t number, const uint64_t a[6])
         char path[XJ_PATH];
         return guest_path(guest, -100, a[0], path);
     }
+    case 7521:
+        return environment_call(guest, a);
     default:
         return XJ_UNHANDLED;
     }

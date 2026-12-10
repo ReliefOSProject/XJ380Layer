@@ -786,30 +786,40 @@ ssize_t volume_write_path(struct volume *volume, const char *path, const void *d
     return error ? error : (ssize_t)length;
 }
 
-int volume_image(struct volume *volume, const char *path, void **image, size_t *size)
+int volume_image_bounded(struct volume *volume, const char *path, void **image, size_t *size,
+                         size_t limit)
 {
     sqlite3_stmt *stmt;
-    int error = prepare(volume, &stmt, "SELECT mode,data FROM nodes WHERE path=?");
+    int error = prepare(volume, &stmt,
+        "SELECT mode,length(data),CASE WHEN length(data)<=?2 THEN data END FROM nodes WHERE path=?1");
     if (error)
         return error;
     bind_path(stmt, 1, path);
+    sqlite3_bind_int64(stmt, 2, limit);
     int rc = sqlite3_step(stmt);
     if (rc == SQLITE_ROW) {
         if (!S_ISREG(sqlite3_column_int(stmt, 0))) {
             error = -EISDIR;
+        } else if ((uint64_t)sqlite3_column_int64(stmt, 1) > limit) {
+            error = -EFBIG;
         } else {
-            *size = (size_t)sqlite3_column_bytes(stmt, 1);
+            *size = (size_t)sqlite3_column_bytes(stmt, 2);
             *image = malloc(*size ? *size : 1);
             if (!*image)
                 error = -ENOMEM;
             else if (*size)
-                memcpy(*image, sqlite3_column_blob(stmt, 1), *size);
+                memcpy(*image, sqlite3_column_blob(stmt, 2), *size);
         }
     } else {
         error = rc == SQLITE_DONE ? -ENOENT : sql_error(rc);
     }
     sqlite3_finalize(stmt);
     return error;
+}
+
+int volume_image(struct volume *volume, const char *path, void **image, size_t *size)
+{
+    return volume_image_bounded(volume, path, image, size, XJ_FILE_LIMIT);
 }
 
 int volume_replace(struct volume *volume, const char *path, const void *data, size_t size,

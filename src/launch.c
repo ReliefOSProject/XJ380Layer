@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "launch.h"
+#include "environment.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -9,22 +10,6 @@
 #include <string.h>
 #include <sys/wait.h>
 #include <unistd.h>
-
-static int env_name_length(const char *value)
-{
-    const char *end = strchr(value, '=');
-    size_t length = end ? (size_t)(end - value) : 0;
-    if (!length || length >= XJ_PATH)
-        return -1;
-    for (size_t i = 0; i < length; i++) {
-        unsigned char c = value[i];
-        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-            c == '_' || (i && c >= '0' && c <= '9'))
-            continue;
-        return -1;
-    }
-    return (int)length;
-}
 
 static int read_volume_file(const char *cwd, const char *path, void **data, size_t *size)
 {
@@ -46,28 +31,18 @@ static int read_volume_file(const char *cwd, const char *path, void **data, size
 int launch_program(bool in_volume, char *const argv[], char *const overrides[],
                    const struct run_options *options)
 {
-    char *env[XJ_VECTOR_LIMIT + 1] = {"PATH=/apps:/system/bin", "HOME=/user"};
-    size_t used = 2;
     for (size_t i = 0; overrides[i]; i++) {
-        int length = env_name_length(overrides[i]);
-        if (length < 0) {
+        if (env_name_length(overrides[i]) < 0) {
             fputs("xj380: expected a guest environment entry in NAME=VALUE form\n", stderr);
             return 2;
         }
-        size_t slot = 0;
-        while (slot < used && (strncmp(env[slot], overrides[i], length) || env[slot][length] != '='))
-            slot++;
-        if (slot == XJ_VECTOR_LIMIT)
-            return 2;
-        env[slot] = overrides[i];
-        used += slot == used;
     }
     void *image = NULL;
     size_t size = 0;
     int status = in_volume ? read_volume_file(options->cwd, argv[0], &image, &size)
                            : file_image(argv[0], &image, &size);
     if (!status)
-        status = guest_execute(image, size, argv, env, options);
+        status = guest_execute(image, size, argv, overrides, options);
     free(image);
     if (status < 0) {
         fprintf(stderr, "xj380: %s: %s\n", argv[0], strerror(-status));

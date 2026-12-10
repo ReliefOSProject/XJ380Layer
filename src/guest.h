@@ -58,6 +58,7 @@ struct guest {
     struct rtld *rtld;
     uint64_t initializer[6];
     uint64_t env_vector;
+    char **environment;
     uint64_t function_stack;
     unsigned call_depth;
     struct guest_thread *active_thread;

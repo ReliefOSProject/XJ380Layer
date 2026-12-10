@@ -55,6 +55,7 @@ ssize_t volume_read(struct volume *, int64_t id, void *data, size_t length, int6
 ssize_t volume_write(struct volume *, int64_t id, const void *data, size_t length, int64_t *offset, bool append);
 ssize_t volume_write_path(struct volume *, const char *path, const void *data, size_t length, int64_t offset);
 int volume_image(struct volume *, const char *path, void **image, size_t *size);
+int volume_image_bounded(struct volume *, const char *path, void **image, size_t *size, size_t limit);
 int volume_replace(struct volume *, const char *path, const void *data, size_t size, unsigned mode);
 int volume_task_set(struct volume *, const struct volume_task *);
 void volume_task_remove(struct volume *, pid_t);

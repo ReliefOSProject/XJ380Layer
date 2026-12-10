@@ -1758,7 +1758,7 @@ static RsvgHandle *load_svg(struct guest *guest, uint64_t address, bool named)
             strpbrk(name, "/\\:") || strstr(name, ".."))
             return NULL;
         snprintf(path, sizeof(path), "/system/resources/svg/%s.svg", name);
-        if (volume_image(&guest->volume, path, &data, &size))
+        if (volume_image_bounded(&guest->volume, path, &data, &size, SVG_LIMIT))
             return NULL;
     } else {
         data = malloc(SVG_LIMIT + 1);

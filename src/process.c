@@ -2,6 +2,7 @@
 #include "guest.h"
 #include "gui.h"
 #include "clipboard.h"
+#include "environment.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -117,7 +118,7 @@ static int64_t vfork_guest(struct guest *guest)
     return child;
 }
 
-static int64_t exec_guest(struct guest *guest, const uint64_t args[6], bool inherit_env)
+static int64_t exec_guest(struct guest *guest, const uint64_t args[6], bool inherit_env, bool native)
 {
     if (guest->active_thread)
         return -ENOTSUP;
@@ -126,8 +127,9 @@ static int64_t exec_guest(struct guest *guest, const uint64_t args[6], bool inhe
     int error = guest_path(guest, AT_FDCWD, args[0], path);
     if (!error)
         error = copy_vector(guest, args[1], &argv);
-    if (!error)
-        error = copy_vector(guest, inherit_env ? guest->env_vector : args[2], &env);
+    uint64_t env_address = inherit_env ? guest->env_vector : args[2];
+    if (!error && (env_address || !native))
+        error = copy_vector(guest, env_address, &env);
     if (!error && !argv[0]) {
         argv[0] = strdup(path);
         if (!argv[0])
@@ -135,7 +137,7 @@ static int64_t exec_guest(struct guest *guest, const uint64_t args[6], bool inhe
     }
 
     if (!error)
-        error = guest_stage_exec(guest, path, argv, env);
+        error = guest_stage_exec(guest, path, argv, env ? env : environment_values(guest));
     free_vector(argv);
     free_vector(env);
     if (error)
@@ -178,7 +180,7 @@ static int64_t spawn_guest(struct guest *guest, const uint64_t args[6], bool inh
             guest->terminal_child = !result;
         }
         if (!result)
-            result = exec_guest(guest, args, inherit_env);
+            result = exec_guest(guest, args, inherit_env, true);
         if (!result) {
             close(handshake[1]);
             siglongjmp(guest->cpu->onhalt, 2);
@@ -251,7 +253,7 @@ int64_t process_call(struct guest *guest, uint64_t number, const uint64_t a[6])
     case 58:
         return vfork_guest(guest);
     case 59: case 7390: {
-        int64_t error = exec_guest(guest, a, false);
+        int64_t error = exec_guest(guest, a, false, number == 7390);
         if (error)
             return error;
         siglongjmp(guest->cpu->onhalt, 2);
@@ -272,9 +274,11 @@ int64_t process_call(struct guest *guest, uint64_t number, const uint64_t a[6])
         return kill(pid, (int)a[1]) < 0 ? -errno : 0;
     }
     case 7439:
-        return spawn_guest(guest, (const uint64_t[6]){a[0]}, true);
-    case 7451: case 7499: case 7520:
-        return spawn_guest(guest, a, number != 7520);
+        return spawn_guest(guest, (const uint64_t[6]){a[0]}, false);
+    case 7451:
+        return spawn_guest(guest, (const uint64_t[6]){a[0], a[1]}, false);
+    case 7499: case 7520:
+        return spawn_guest(guest, a, number == 7499);
     default:
         return XJ_UNHANDLED;
     }

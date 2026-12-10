@@ -120,6 +120,7 @@ export_call xapi_QueryFileAccess,        7500, 2
 export_call xapi_RequestFileAccess,      7501, 2
 export_call xapi_WindowControl,          7510, 3
 export_call xapi_RunEnv,                 7520, 3
+export_call xapi_GetEnvironment,         7521, 3
 
 .macro audio_call name, op
     .global \name

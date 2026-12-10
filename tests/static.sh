@@ -47,6 +47,14 @@ printf '%s\n' 'Concurrent append and restart persistence passed'
 printf '%s\n' 'Fork, exec, vfork, spawn, wait and inherited descriptor state passed'
 printf '%s\n' 'Terminal spawned a guest ELF with bidirectional PTY stdio'
 
+printf 'LAYER=system\nLITERAL="$(true) # UTF-8"\n' > "$xdg/system.env"
+printf '\357\273\277# Account variables\r\nexport LAYER = "account" # override\r\nEMPTY=\r\n' > "$xdg/user.env"
+"$output/src/xj380" --import "$xdg/system.env" /system/system.env
+"$output/src/xj380" --import "$xdg/user.env" /users/guest/user.env
+"$output/src/xj380" --env LAYER=command --guest /user/process.elf environment 2>"$xdg/reload.log"
+grep -F '/users/guest/user.env: Invalid argument' "$xdg/reload.log"
+printf '%s\n' 'Packed environment, reload rollback, launch overrides and inheritance passed'
+
 "$compiler" -nostdlib -static -no-pie -fno-stack-protector -Wl,-Ttext=0x200000 \
     -o "$output/tests/network.elf" "$src/network.c"
 "$output/src/xj380" "$output/tests/network.elf"

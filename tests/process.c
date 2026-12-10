@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <stdint.h>
+#include <stddef.h>
 
 static long call(long number, long first, long second, long third, long fourth)
 {
@@ -108,10 +109,64 @@ static int test_terminal(void)
     return 0;
 }
 
+static int spawn_and_wait(long number, const char *mode, char *const env[])
+{
+    const char *args[] = {"/user/process.elf", mode, 0};
+    long pid = call(number, ADDRESS(args[0]), ADDRESS(args), ADDRESS(env), 0);
+    int status;
+    return pid > 0 && call(61, pid, ADDRESS(&status), 0, 0) == pid && status == 0;
+}
+
+static int test_environment(char **env)
+{
+    static const char expected[] =
+        "PATH=/apps:/system/bin\0HOME=/user\0LAYER=account\0LITERAL=$(true) # UTF-8\0EMPTY=\0";
+    char packed[sizeof(expected)];
+    size_t size = sizeof(expected);
+    if (call(7521, 0, 0, 0, 0) != (long)size ||
+        call(7521, ADDRESS(packed), size - 1, 0, 0) != -34 ||
+        call(7521, ADDRESS(packed), size, 0, 0) != (long)size)
+        return 40;
+    for (size_t i = 0; i < size; i++)
+        if (packed[i] != expected[i])
+            return 41;
+    if (!env[2] || !equal(env[2], "LAYER=command"))
+        return 42;
+    char *const empty[] = {0};
+    if (!spawn_and_wait(7451, "account-env", 0) ||
+        !spawn_and_wait(7520, "account-env", 0) ||
+        !spawn_and_wait(7499, "inherited-env", 0) ||
+        !spawn_and_wait(7520, "empty-env", empty))
+        return 43;
+    long fd = call(2, ADDRESS("/users/guest/user.env"), 513, 0, 0);
+    if (fd < 0 || call(1, fd, ADDRESS("LAYER='"), 7, 0) != 7 ||
+        call(3, fd, 0, 0, 0) ||
+        call(7521, 0, 0, 1, 0) != -22 ||
+        call(7521, ADDRESS(packed), size, 0, 0) != (long)size)
+        return 44;
+    for (size_t i = 0; i < size; i++)
+        if (packed[i] != expected[i])
+            return 45;
+    return 0;
+}
+
 void _start(int argc, char **argv, char **env)
 {
-    int status = argc == 1 ? test_parent() :
-        argc == 2 && equal(argv[1], "terminal") ? test_terminal() : test_child(argc, argv, env);
+    int status;
+    if (argc == 1)
+        status = test_parent();
+    else if (argc == 2 && equal(argv[1], "terminal"))
+        status = test_terminal();
+    else if (argc == 2 && equal(argv[1], "environment"))
+        status = test_environment(env);
+    else if (argc == 2 && equal(argv[1], "account-env"))
+        status = !env[2] || !equal(env[2], "LAYER=account");
+    else if (argc == 2 && equal(argv[1], "inherited-env"))
+        status = !env[2] || !equal(env[2], "LAYER=command");
+    else if (argc == 2 && equal(argv[1], "empty-env"))
+        status = !!env[0];
+    else
+        status = test_child(argc, argv, env);
     call(60, status, 0, 0, 0);
     __builtin_unreachable();
 }
