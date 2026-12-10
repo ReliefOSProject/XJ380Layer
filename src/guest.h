@@ -63,6 +63,8 @@ int guest_release(struct guest *guest, uint64_t addr, uint64_t bytes);
 int64_t system_call(struct guest *, uint64_t, const uint64_t[6]);
 int64_t memory_call(struct guest *, uint64_t, const uint64_t[6]);
 int64_t process_call(struct guest *, uint64_t, const uint64_t[6]);
+int64_t network_call(struct guest *, uint64_t, const uint64_t[6]);
+int resolve_name(char *, char *, size_t);
 int64_t guest_call(struct guest *, uint64_t, const uint64_t[6]);
 _Noreturn void guest_exit(struct guest *guest, int status);
 

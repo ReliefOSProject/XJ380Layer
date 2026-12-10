@@ -20,6 +20,8 @@ struct file_state {
     pthread_mutex_t lock;
     int64_t offset;
     int status;
+    size_t response_size;
+    char response[1025];
 };
 
 static int init_state(struct file *file)
@@ -60,7 +62,7 @@ static struct file *get_file(struct guest *guest, int fd)
     return fd >= 0 && fd < XJ_FDS ? guest->fds[fd].file : NULL;
 }
 
-static int close_fd(struct guest *guest, int fd)
+int fd_close(struct guest *guest, int fd)
 {
     struct file *file = get_file(guest, fd);
     if (!file)
@@ -95,11 +97,9 @@ int fd_add(struct guest *guest, int host, int64_t inode, int flags)
         return fd < 0 ? fd : -ENOMEM;
     }
     *file = (struct file){.inode = inode, .host = host, .flags = flags & ~O_CLOEXEC, .refs = 1};
-    if (inode) {
+    if (host < 0) {
         int error = init_state(file);
         if (error) {
-            if (host >= 0)
-                close(host);
             free(file);
             return error;
         }
@@ -112,6 +112,20 @@ int fd_host(struct guest *guest, int fd)
 {
     struct file *file = get_file(guest, fd);
     return file && file->host >= 0 ? file->host : -EBADF;
+}
+
+int fd_socket_add(struct guest *guest, int host, int flags)
+{
+    int fd = fd_add(guest, host, 0, flags | O_RDWR);
+    if (fd >= 0)
+        guest->fds[fd].file->socket = true;
+    return fd;
+}
+
+int fd_socket_host(struct guest *guest, int fd)
+{
+    struct file *file = get_file(guest, fd);
+    return !file ? -EBADF : file->socket ? file->host : -ENOTSOCK;
 }
 
 int files_init(struct guest *guest)
@@ -139,7 +153,7 @@ void files_close(struct guest *guest, bool exec_only)
 {
     for (int fd = 0; fd < XJ_FDS; fd++) {
         if (!exec_only || (guest->fds[fd].flags & FD_CLOEXEC))
-            close_fd(guest, fd);
+            fd_close(guest, fd);
     }
 }
 
@@ -177,6 +191,14 @@ static int open_file(struct guest *guest, int dirfd, uint64_t address, int flags
         return error;
     if ((flags & O_ACCMODE) == 3)
         return -EINVAL;
+    if (!strcmp(path, "/run/dns/resolve")) {
+        if (guest->options->offline)
+            return -ENETDOWN;
+        int fd = fd_add(guest, -1, 0, flags);
+        if (fd >= 0)
+            guest->fds[fd].file->resolver = true;
+        return fd;
+    }
     if (!strcmp(path, "/dev/null")) {
         int fd = open("/dev/null", (flags & O_ACCMODE) | O_CLOEXEC);
         return fd < 0 ? -errno : fd_add(guest, fd, 0, flags);
@@ -205,10 +227,45 @@ static int open_file(struct guest *guest, int dirfd, uint64_t address, int flags
     return fd_add(guest, -1, node.id, flags);
 }
 
+static int64_t resolver_io(struct guest *guest, struct file *file, uint64_t address,
+                           size_t size, bool writing)
+{
+    struct file_state *state = file->state;
+    int result = lock_state(state);
+    if (result)
+        return result;
+    if (writing) {
+        char query[320];
+        if (size >= sizeof(query))
+            result = -EINVAL;
+        else if (!(result = guest_read(guest, query, address, size))) {
+            query[size] = 0;
+            result = resolve_name(query, state->response, sizeof(state->response));
+            if (result >= 0) {
+                state->response_size = result;
+                state->offset = 0;
+                result = (int)size;
+            }
+        }
+    } else {
+        size_t remaining = state->response_size - state->offset;
+        size_t count = size < remaining ? size : remaining;
+        result = guest_write(guest, address, state->response + state->offset, count);
+        if (!result) {
+            state->offset += count;
+            result = (int)count;
+        }
+    }
+    pthread_mutex_unlock(&state->lock);
+    return result;
+}
+
 static int64_t file_io(struct guest *guest, int fd, uint64_t address, uint64_t size,
                        bool writing, bool positioned, int64_t position)
 {
     struct file *file = get_file(guest, fd);
+    if (file && file->resolver)
+        return positioned ? -ESPIPE : resolver_io(guest, file, address, size, writing);
     if (!file || (file->flags & O_ACCMODE) == (writing ? O_RDONLY : O_WRONLY))
         return -EBADF;
     if (size > 1024 * 1024)
@@ -289,6 +346,8 @@ static int64_t file_seek(struct guest *guest, int fd, int64_t offset, int whence
     struct file *file = get_file(guest, fd);
     if (!file)
         return -EBADF;
+    if (file->resolver)
+        return -ESPIPE;
     if (file->host >= 0) {
         off_t result = lseek(file->host, offset, whence);
         return result == -1 ? -errno : result;
@@ -381,7 +440,7 @@ static int dup_fd(struct guest *guest, int fd, int requested, int first, int fla
     int copy = requested < 0 ? new_fd(guest, first) : requested;
     if (copy < 0 || copy == fd)
         return copy;
-    close_fd(guest, copy);
+    fd_close(guest, copy);
     file->refs++;
     guest->fds[copy] = (struct fd_entry){file, flags};
     return copy;
@@ -440,8 +499,8 @@ static int pipe_fds(struct guest *guest, uint64_t dest, int flags)
     int error = translation[0] < 0 ? translation[0] : translation[1] < 0 ? translation[1]
         : guest_write(guest, dest, translation, sizeof(translation));
     if (error) {
-        close_fd(guest, translation[0]);
-        close_fd(guest, translation[1]);
+        fd_close(guest, translation[0]);
+        fd_close(guest, translation[1]);
     }
     return error;
 }
@@ -662,7 +721,7 @@ int64_t file_call(struct guest *guest, uint64_t number, const uint64_t a[6])
     case 2:
         return open_file(guest, AT_FDCWD, a[0], (int)a[1], (unsigned)a[2]);
     case 3:
-        return close_fd(guest, fd);
+        return fd_close(guest, fd);
     case 4:
     case 6:
         return a[0] ? file_stat(guest, AT_FDCWD, a[0], a[1], 0) : -EFAULT;
