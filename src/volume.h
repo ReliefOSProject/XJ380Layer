@@ -33,6 +33,10 @@ struct volume_task {
 typedef int (*volume_entry)(void *, const char *, const struct node *);
 typedef int (*volume_task_entry)(void *, const struct volume_task *);
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 int volume_open(struct volume *);
 void volume_close(struct volume *);
 int volume_disconnect(struct volume *);
@@ -62,5 +66,9 @@ int volume_clear_clipboard(struct volume *, uint64_t revision);
 int volume_clipboard_claim(struct volume *, uint64_t revision);
 int volume_clipboard_consume(struct volume *, uint64_t revision);
 void volume_clipboard_release(struct volume *, uint64_t revision);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

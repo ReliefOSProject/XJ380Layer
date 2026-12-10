@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "launch.h"
+#include "dialog.h"
 
 #include <FL/Fl.H>
 #include <FL/Fl_Box.H>
@@ -16,6 +17,7 @@
 #include <FL/fl_ask.H>
 
 #include <cerrno>
+#include <cstdio>
 #include <cstring>
 #include <fcntl.h>
 #include <spawn.h>
@@ -114,6 +116,16 @@ private:
 
     void browse()
     {
+        if (guest_->value()) {
+            char file[XJ_PATH];
+            const char *initial = *path_->value() ? path_->value() : cwd_->value();
+            int error = choose_guest_file(false, "Select an XJ380 application", initial, file);
+            if (error)
+                fl_alert("Could not open the guest volume. %s", strerror(-error));
+            else if (*file)
+                path_->value(file);
+            return;
+        }
         Fl_Native_File_Chooser chooser(Fl_Native_File_Chooser::BROWSE_FILE);
         chooser.title("Select an XJ380 application");
         chooser.filter("ELF applications\t*.elf");
@@ -286,8 +298,18 @@ private:
     }
 };
 
-int main()
+int main(int argc, char **argv)
 {
+    if (argc == 5 && !strcmp(argv[1], "--file-dialog")) {
+        Fl::scheme("gtk+");
+        char path[XJ_PATH];
+        int error = choose_guest_file(!strcmp(argv[2], "save"), argv[3], argv[4], path);
+        if (error) {
+            fprintf(stderr, "xj380: file dialog: %s\n", strerror(-error));
+            return 1;
+        }
+        return fputs(path, stdout) < 0 || fflush(stdout) < 0;
+    }
     Launcher launcher;
     launcher.show();
     return Fl::run();

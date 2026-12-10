@@ -9,15 +9,22 @@
 #include <X11/keysym.h>
 #include <cairo/cairo-xlib.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <gdk-pixbuf/gdk-pixbuf.h>
 #include <math.h>
 #include <pango/pangocairo.h>
+#include <poll.h>
+#include <signal.h>
+#include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+
+extern char **environ;
 
 enum {
     WINDOW_LIMIT = 32,
@@ -352,6 +359,116 @@ static int connect_display(struct guest *guest)
     gui->input = XOpenIM(gui->display, NULL, NULL, NULL);
     guest->gui = gui;
     return 0;
+}
+
+static int file_dialog_result(struct gui *gui, char path[XJ_PATH], int fd, pid_t child)
+{
+    size_t used = 0;
+    int error = 0;
+    struct pollfd source = {.fd = fd, .events = POLLIN};
+    while (used < XJ_PATH) {
+        int ready = poll(&source, 1, 50);
+        if (ready < 0 && errno == EINTR)
+            continue;
+        if (ready < 0) {
+            error = -errno;
+            break;
+        }
+        if (ready) {
+            ssize_t count = read(fd, path + used, XJ_PATH - used);
+            if (count < 0 && errno == EINTR)
+                continue;
+            if (count <= 0) {
+                if (count < 0)
+                    error = -errno;
+                break;
+            }
+            used += (size_t)count;
+        }
+        // Paint uncovered windows while the calling guest callback is suspended.
+        for (size_t i = 0; i < WINDOW_LIMIT; i++) {
+            struct window *window = gui->windows[i];
+            XEvent event;
+            if (window && XCheckTypedWindowEvent(gui->display, window->object, Expose, &event))
+                present(gui, window);
+        }
+    }
+    close(fd);
+    if (used == XJ_PATH)
+        error = -ENAMETOOLONG;
+    if (error)
+        kill(child, SIGTERM);
+    int status;
+    pid_t waited;
+    do {
+        waited = waitpid(child, &status, 0);
+    } while (waited < 0 && errno == EINTR);
+    if (error)
+        return error;
+    if (waited < 0)
+        return -errno;
+    if (!WIFEXITED(status) || WEXITSTATUS(status))
+        return -EIO;
+    path[used] = 0;
+    return 0;
+}
+
+static int file_dialog(struct guest *guest, const uint64_t a[6])
+{
+    if (a[0] > 1 || !a[3] || !a[4])
+        return -EINVAL;
+    char input[XJ_PATH], initial[XJ_PATH], title[8192] = {0};
+    int error = guest_check(guest, a[3], 1, PROT_WRITE);
+    if (!error && a[1])
+        error = guest_string(guest, a[1], title, sizeof(title));
+    if (!error && a[2])
+        error = guest_string(guest, a[2], input, sizeof(input));
+    if (!error)
+        error = volume_path(guest->cwd, a[2] && *input ? input : ".", initial);
+    if (!error)
+        error = connect_display(guest);
+    if (error)
+        return error;
+
+    char program[4096];
+    ssize_t length = readlink("/proc/self/exe", program, sizeof(program) - 1);
+    if (length < 0)
+        return -errno;
+    program[length] = 0;
+    char *basename = strrchr(program, '/');
+    if (!basename || (size_t)(basename + 1 - program) + sizeof("xj380-gui") > sizeof(program))
+        return -ENAMETOOLONG;
+    strcpy(basename + 1, "xj380-gui");
+    char *argv[] = {program, "--file-dialog", a[0] ? "save" : "open", title, initial, NULL};
+
+    int channel[2];
+    if (pipe2(channel, O_CLOEXEC) < 0)
+        return -errno;
+    pid_t child;
+    posix_spawn_file_actions_t actions;
+    error = posix_spawn_file_actions_init(&actions);
+    if (!error) {
+        error = posix_spawn_file_actions_adddup2(&actions, channel[1], STDOUT_FILENO);
+        if (!error)
+            error = posix_spawn(&child, program, &actions, NULL, argv, environ);
+        posix_spawn_file_actions_destroy(&actions);
+    }
+    close(channel[1]);
+    if (error) {
+        close(channel[0]);
+        return -error;
+    }
+
+    char choice[XJ_PATH];
+    error = file_dialog_result(guest->gui, choice, channel[0], child);
+    if (error)
+        return error;
+    size_t size = strlen(choice) + 1;
+    if (a[4] < size) {
+        size = a[4];
+        choice[size - 1] = 0;
+    }
+    return guest_write(guest, a[3], choice, size);
 }
 
 static int clipboard_window(struct guest *guest)
@@ -2085,6 +2202,8 @@ int64_t gui_call(struct guest *guest, uint64_t number, const uint64_t a[6])
         int error = a[0] ? guest_write(guest, a[0], &width, 4) : 0;
         return !error && a[1] ? guest_write(guest, a[1], &height, 4) : error;
     }
+    case 7450:
+        return file_dialog(guest, a);
     case 7463:
         return image_to_buffer(guest, a);
     case 7484:

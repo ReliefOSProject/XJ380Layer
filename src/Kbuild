@@ -28,11 +28,11 @@ quiet_cmd_xj_cxx = CXX     $@
       cmd_xj_cxx = $(CXX) $(XJ_CXXFLAGS) $(FLTK_CFLAGS) -MMD -MF $(depfile) -c -o $@ $<
 
 quiet_cmd_xj_gui = LD      $@
-      cmd_xj_gui = $(CXX) $(XJ_LDFLAGS) -o $@ $(real-prereqs) $(FLTK_LIBS)
+      cmd_xj_gui = $(CXX) $(XJ_LDFLAGS) -o $@ $(real-prereqs) $(FLTK_LIBS) -lsqlite3
 
-targets += launcher.o
-$(obj)/launcher.o: $(src)/launcher.cpp FORCE
+targets += launcher.o dialog.o
+$(obj)/%.o: $(src)/%.cpp FORCE
 	$(call if_changed_dep,xj_cxx)
 
-$(obj)/xj380-gui: $(obj)/launcher.o FORCE
+$(obj)/xj380-gui: $(addprefix $(obj)/,launcher.o dialog.o volume.o bundle.o) FORCE
 	$(call if_changed,xj_gui)
