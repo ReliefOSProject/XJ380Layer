@@ -464,6 +464,31 @@ pid_t getpid(void)
     return checked(enter_syscall(39, 0, 0, 0, 0, 0, 0));
 }
 
+uid_t getuid(void)
+{
+    return enter_syscall(102, 0, 0, 0, 0, 0, 0);
+}
+
+gid_t getgid(void)
+{
+    return enter_syscall(104, 0, 0, 0, 0, 0, 0);
+}
+
+uid_t geteuid(void)
+{
+    return enter_syscall(107, 0, 0, 0, 0, 0, 0);
+}
+
+gid_t getegid(void)
+{
+    return enter_syscall(108, 0, 0, 0, 0, 0, 0);
+}
+
+int getgroups(int size, gid_t list[])
+{
+    return checked(enter_syscall(115, size, (uintptr_t)list, 0, 0, 0, 0));
+}
+
 int nanosleep(const struct timespec *duration, struct timespec *remaining)
 {
     return checked(enter_syscall(35, (uintptr_t)duration, (uintptr_t)remaining, 0, 0, 0, 0));

@@ -142,9 +142,18 @@ int64_t system_call(struct guest *guest, uint64_t number, const uint64_t a[6])
         return guest_write(guest, a[0], names, sizeof(names));
     }
     case 102: case 104: case 107: case 108:
-        return 1000;
+        // These identifiers belong to the guest ABI.
+        return 0;
     case 110:
         return guest->parent_pid;
+    case 115: {
+        const uint32_t group = 0;
+        int capacity = (int)a[0];
+        if (capacity < 0)
+            return -EINVAL;
+        int error = capacity ? guest_write(guest, a[1], &group, sizeof(group)) : 0;
+        return error ? error : 1;
+    }
     case 201: {
         int64_t now = time(NULL);
         if (a[0]) {
