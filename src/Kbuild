@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 always-y := xj380 xj380-gui
 ccflags-y += $(GUI_CFLAGS)
-xj380_objects := main.o launch.o guest.o elf.o rtld.o syscall.o volume.o files.o memory.o xapi_file.o gui.o system.o bundle.o
+xj380_objects := main.o launch.o guest.o elf.o rtld.o syscall.o volume.o files.o memory.o xapi_file.o gui.o system.o process.o bundle.o
 asflags-y += -Wa,-I$(VPATH)/bundle
 $(obj)/bundle.o: $(addprefix $(VPATH)/bundle/,fmanager.elf shell.elf fm_bg.png folder.png terminal.png)
 

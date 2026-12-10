@@ -180,8 +180,7 @@ static int data_directory(char **path)
 
 int volume_open(struct volume *volume)
 {
-    volume->db = NULL;
-    volume->lock = -1;
+    *volume = (struct volume){.lock = -1};
     char *dir = NULL;
     int error = data_directory(&dir);
     if (error) {
@@ -229,15 +228,11 @@ int volume_open(struct volume *volume)
         }
     }
 
-    char *path = NULL;
-    if (!error && asprintf(&path, "%s/volume.sqlite3", dir) < 0)
+    if (!error && asprintf(&volume->path, "%s/volume.sqlite3", dir) < 0)
         error = -ENOMEM;
     free(dir);
     if (!error)
-        error = sql_error(sqlite3_open_v2(path, &volume->db, SQLITE_OPEN_READWRITE, NULL));
-    free(path);
-    if (!error)
-        error = sql_error(sqlite3_busy_timeout(volume->db, 8000));
+        error = volume_reconnect(volume, false);
 
     if (!error && exclusive) {
         error = exec_sql(volume,
@@ -269,8 +264,33 @@ void volume_close(struct volume *volume)
     sqlite3_close(volume->db);
     if (volume->lock != -1)
         close(volume->lock);
-    volume->db = NULL;
-    volume->lock = -1;
+    free(volume->path);
+    *volume = (struct volume){.lock = -1};
+}
+
+int volume_disconnect(struct volume *volume)
+{
+    int error = sql_error(sqlite3_close(volume->db));
+    if (!error)
+        volume->db = NULL;
+    return error;
+}
+
+int volume_reconnect(struct volume *volume, bool fork_child)
+{
+    if (fork_child) {
+        struct flock lock = {.l_type = F_RDLCK, .l_whence = SEEK_SET};
+        int result;
+        do {
+            result = fcntl(volume->lock, F_SETLKW, &lock);
+        } while (result < 0 && errno == EINTR);
+        if (result < 0)
+            return -errno;
+    }
+    int error = sql_error(sqlite3_open_v2(volume->path, &volume->db, SQLITE_OPEN_READWRITE, NULL));
+    if (!error)
+        error = sql_error(sqlite3_busy_timeout(volume->db, 8000));
+    return error;
 }
 
 int volume_path(const char *cwd, const char *path, char out[XJ_PATH])

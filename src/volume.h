@@ -14,6 +14,7 @@ struct sqlite3;
 struct volume {
     struct sqlite3 *db;
     int lock;
+    char *path;
 };
 
 struct node {
@@ -27,6 +28,8 @@ typedef int (*volume_entry)(void *, const char *, const struct node *);
 
 int volume_open(struct volume *);
 void volume_close(struct volume *);
+int volume_disconnect(struct volume *);
+int volume_reconnect(struct volume *, bool fork_child);
 int volume_path(const char *cwd, const char *path, char out[XJ_PATH]);
 int volume_stat(struct volume *, const char *path, struct node *);
 int volume_fstat(struct volume *, int64_t id, struct node *);

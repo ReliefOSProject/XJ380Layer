@@ -530,7 +530,7 @@ void gui_poll(struct guest *guest)
     struct gui *gui = guest->gui;
     if (!gui)
         return;
-    for (int budget = 8; budget > 0 && XPending(gui->display); budget--) {
+    for (int budget = 8; budget > 0 && guest->gui == gui && XPending(gui->display); budget--) {
         XEvent event;
         XNextEvent(gui->display, &event);
         if (XFilterEvent(&event, None))

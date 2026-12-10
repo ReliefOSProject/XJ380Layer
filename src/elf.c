@@ -287,10 +287,12 @@ static int build_stack(struct guest *guest, char *const argv[], char *const env[
         (error = guest_write(guest, env_ptr + (envc + 1) * 8, aux, sizeof(aux))))
         goto out;
 
+    guest->env_vector = env_ptr;
     if (obj->dynamic_size) {
         Put64(cpu->sp, stack);
-        const uint64_t init[6] = {argc, arg_ptr, env_ptr};
-        error = rtld_start(guest, init);
+        guest->initializer[0] = argc;
+        guest->initializer[1] = arg_ptr;
+        guest->initializer[2] = env_ptr;
         goto out;
     }
 
@@ -309,7 +311,7 @@ out:
 }
 
 int guest_load(struct guest *guest, const void *image, size_t size,
-               char *const argv[], char *const env[])
+               const char *name, char *const argv[], char *const env[])
 {
     struct Machine *cpu = guest->cpu;
     cpu->flags = SetFlag(cpu->flags, FLAGS_IF, 1);
@@ -327,7 +329,7 @@ int guest_load(struct guest *guest, const void *image, size_t size,
         if (main.base)
             cpu->system->automap += DSO_SPAN;
         if (main.dynamic_size)
-            error = rtld_prepare(guest, &main, argv[0]);
+            error = rtld_prepare(guest, &main, name);
     }
     if (!error)
         error = build_stack(guest, argv, env, &main);

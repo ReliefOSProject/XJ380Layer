@@ -163,6 +163,86 @@ _Noreturn void guest_exit(struct guest *guest, int status)
     siglongjmp(guest->cpu->onhalt, 1);
 }
 
+static struct Machine *new_cpu(void)
+{
+    struct System *system = NewSystem(XED_MACHINE_MODE_LONG);
+    struct Machine *cpu = system ? NewMachine(system, NULL) : NULL;
+    if (!cpu && system)
+        FreeSystem(system);
+    return cpu;
+}
+
+int guest_stage_exec(struct guest *guest, const char *path, char *const argv[], char *const env[])
+{
+    void *image = NULL;
+    size_t size = 0;
+    int error = volume_image(&guest->volume, path, &image, &size);
+    if (error)
+        return error;
+    struct Machine *cpu = new_cpu();
+    if (!cpu) {
+        free(image);
+        return -ENOMEM;
+    }
+    struct guest next = {.cpu = cpu, .volume = guest->volume};
+    strcpy(next.cwd, guest->cwd);
+    struct Machine *previous = guest->cpu;
+    g_machine = cpu;
+    error = guest_load(&next, image, size, path, argv, env);
+    free(image);
+    if (error) {
+        rtld_close(&next);
+        FreeMachine(cpu);
+        g_machine = previous;
+        return error;
+    }
+    g_machine = previous;
+    guest->replacement = cpu;
+    rtld_close(guest);
+    guest->rtld = next.rtld;
+    memcpy(guest->initializer, next.initializer, sizeof(guest->initializer));
+    guest->env_vector = next.env_vector;
+    guest->brk_base = next.brk_base;
+    guest->program_break = next.program_break;
+    return 0;
+}
+
+static int run_cpu(struct guest *guest)
+{
+    for (;;) {
+        struct Machine *cpu = guest->cpu;
+        cpu->canhalt = true;
+        switch (sigsetjmp(cpu->onhalt, 1)) {
+        case 0: {
+            int error = guest->rtld ? rtld_start(guest, guest->initializer) : 0;
+            if (error)
+                return error;
+            for (;;) {
+                gui_poll(guest);
+                for (unsigned i = 0; i < 4096; i++)
+                    ExecuteInstruction(cpu);
+            }
+        }
+        case 2:
+            gui_close(guest, 0);
+            xapi_files_reset(guest);
+            files_close(guest, true);
+            FreeMachine(cpu);
+            guest->cpu = g_machine = guest->replacement;
+            guest->replacement = NULL;
+            guest->function_stack = 0;
+            guest->call_depth = 0;
+            if (guest->vfork_pipe >= 0) {
+                close(guest->vfork_pipe);
+                guest->vfork_pipe = -1;
+            }
+            break;
+        default:
+            return guest->status;
+        }
+    }
+}
+
 int guest_execute(const void *image, size_t size, char *const argv[], char *const env[],
                   const struct run_options *options)
 {
@@ -170,6 +250,7 @@ int guest_execute(const void *image, size_t size, char *const argv[], char *cons
     if (!guest)
         return -ENOMEM;
     guest->trace = getenv("XJ380_TRACE") != NULL;
+    guest->vfork_pipe = -1;
     guest->options = options;
     int result = volume_open(&guest->volume);
     if (result) {
@@ -194,29 +275,17 @@ int guest_execute(const void *image, size_t size, char *const argv[], char *cons
     InitMap();
     InitBus();
 
-    struct System *system = NewSystem(XED_MACHINE_MODE_LONG);
-    struct Machine *machine = system ? NewMachine(system, NULL) : NULL;
+    struct Machine *machine = new_cpu();
     result = -ENOMEM;
     if (machine) {
         current_guest = guest;
         guest->cpu = g_machine = machine;
-        machine->canhalt = true;
-        if (sigsetjmp(machine->onhalt, 1) == 0) {
-            result = guest_load(guest, image, size, argv, env);
-            if (!result) {
-                for (;;) {
-                    gui_poll(guest);
-                    for (unsigned i = 0; i < 4096; i++)
-                        ExecuteInstruction(machine);
-                }
-            }
-        } else {
-            result = guest->status;
-        }
-        FreeMachine(machine);
+        result = guest_load(guest, image, size, argv[0], argv, env);
+        if (!result)
+            result = run_cpu(guest);
+        FreeMachine(guest->cpu);
+        g_machine = NULL;
         current_guest = NULL;
-    } else if (system) {
-        FreeSystem(system);
     }
 out:
     gui_close(guest, 0);
@@ -224,6 +293,8 @@ out:
     xapi_files_reset(guest);
     files_close(guest, false);
     volume_close(&guest->volume);
+    if (guest->vfork_pipe >= 0)
+        close(guest->vfork_pipe);
     free(guest);
     return result;
 }

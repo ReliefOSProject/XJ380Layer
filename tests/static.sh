@@ -33,3 +33,9 @@ done
 "$output/src/xj380" "$output/tests/volume.elf" r
 test -s "$xdg/xj380layer/volume.sqlite3"
 printf '%s\n' 'Concurrent append and restart persistence passed'
+
+"$compiler" -nostdlib -static -no-pie -fno-stack-protector -Wl,-Ttext=0x200000 \
+    -o "$output/tests/process.elf" "$src/process.c"
+"$output/src/xj380" --import "$output/tests/process.elf" /user/process.elf
+"$output/src/xj380" --guest /user/process.elf
+printf '%s\n' 'Fork, exec, vfork, spawn, wait and inherited descriptor state passed'

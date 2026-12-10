@@ -9,11 +9,12 @@
 
 struct guest;
 struct pollfd;
+struct file_state;
 enum { XJ_FDS = 512 };
 
 struct file {
     int64_t inode;
-    int64_t offset;
+    struct file_state *state;
     int host;
     int flags;
     unsigned refs;

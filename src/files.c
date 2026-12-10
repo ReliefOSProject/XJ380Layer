@@ -6,6 +6,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <poll.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -14,6 +15,45 @@
 #include <sys/ioctl.h>
 #include <termios.h>
 #include <unistd.h>
+
+struct file_state {
+    pthread_mutex_t lock;
+    int64_t offset;
+    int status;
+};
+
+static int init_state(struct file *file)
+{
+    struct file_state *state = mmap(NULL, sizeof(*state), PROT_READ | PROT_WRITE,
+                                    MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (state == MAP_FAILED)
+        return -errno;
+    pthread_mutexattr_t attr;
+    int error = pthread_mutexattr_init(&attr);
+    if (!error) {
+        error = pthread_mutexattr_setpshared(&attr, PTHREAD_PROCESS_SHARED);
+        if (!error)
+            error = pthread_mutexattr_setrobust(&attr, PTHREAD_MUTEX_ROBUST);
+        if (!error)
+            error = pthread_mutex_init(&state->lock, &attr);
+        pthread_mutexattr_destroy(&attr);
+    }
+    if (error) {
+        munmap(state, sizeof(*state));
+        return -error;
+    }
+    state->status = file->flags & (O_APPEND | O_NONBLOCK);
+    file->state = state;
+    return 0;
+}
+
+static int lock_state(struct file_state *state)
+{
+    int error = pthread_mutex_lock(&state->lock);
+    if (error == EOWNERDEAD)
+        error = pthread_mutex_consistent(&state->lock);
+    return -error;
+}
 
 static struct file *get_file(struct guest *guest, int fd)
 {
@@ -29,6 +69,8 @@ static int close_fd(struct guest *guest, int fd)
     if (--file->refs == 0) {
         if (file->host >= 0)
             close(file->host);
+        if (file->state)
+            munmap(file->state, sizeof(*file->state));
         free(file);
     }
     return 0;
@@ -53,6 +95,15 @@ int fd_add(struct guest *guest, int host, int64_t inode, int flags)
         return fd < 0 ? fd : -ENOMEM;
     }
     *file = (struct file){.inode = inode, .host = host, .flags = flags & ~O_CLOEXEC, .refs = 1};
+    if (inode) {
+        int error = init_state(file);
+        if (error) {
+            if (host >= 0)
+                close(host);
+            free(file);
+            return error;
+        }
+    }
     guest->fds[fd] = (struct fd_entry){file, (flags & O_CLOEXEC) ? FD_CLOEXEC : 0};
     return fd;
 }
@@ -184,17 +235,23 @@ static int64_t file_io(struct guest *guest, int fd, uint64_t address, uint64_t s
         if (result < 0)
             result = -errno;
     } else {
-        int64_t offset = positioned ? position : file->offset;
+        struct file_state *state = file->state;
+        if (!positioned && (result = lock_state(state)))
+            goto out;
+        int64_t offset = positioned ? position : state->offset;
         if (writing) {
             result = volume_write(&guest->volume, file->inode, buffer, size,
-                                  &offset, !positioned && (file->flags & O_APPEND));
+                                  &offset, !positioned && (state->status & O_APPEND));
         } else {
             result = volume_read(&guest->volume, file->inode, buffer, size, offset);
             if (result >= 0)
                 offset += result;
         }
-        if (result >= 0 && !positioned)
-            file->offset = offset;
+        if (!positioned) {
+            if (result >= 0)
+                state->offset = offset;
+            pthread_mutex_unlock(&state->lock);
+        }
     }
     if (!writing && result > 0) {
         int error = guest_write(guest, address, buffer, (size_t)result);
@@ -236,23 +293,27 @@ static int64_t file_seek(struct guest *guest, int fd, int64_t offset, int whence
         off_t result = lseek(file->host, offset, whence);
         return result == -1 ? -errno : result;
     }
-    int64_t base = 0;
+    struct file_state *state = file->state;
+    int error = lock_state(state);
+    if (error)
+        return error;
+    int64_t base = 0, target;
     if (whence == SEEK_CUR) {
-        base = file->offset;
+        base = state->offset;
     } else if (whence == SEEK_END) {
         struct node node;
-        int error = volume_fstat(&guest->volume, file->inode, &node);
-        if (error)
-            return error;
-        base = node.size;
+        error = volume_fstat(&guest->volume, file->inode, &node);
+        if (!error)
+            base = node.size;
     } else if (whence != SEEK_SET) {
-        return -EINVAL;
+        error = -EINVAL;
     }
-    int64_t target;
-    if (__builtin_add_overflow(base, offset, &target) || target < 0)
-        return -EINVAL;
-    file->offset = target;
-    return target;
+    if (!error && (__builtin_add_overflow(base, offset, &target) || target < 0))
+        error = -EINVAL;
+    if (!error)
+        state->offset = target;
+    pthread_mutex_unlock(&state->lock);
+    return error ? error : target;
 }
 
 struct guest_stat {
@@ -326,6 +387,24 @@ static int dup_fd(struct guest *guest, int fd, int requested, int first, int fla
     return copy;
 }
 
+static int64_t fd_status(struct file *file, bool set, int value)
+{
+    const int mask = O_APPEND | O_NONBLOCK;
+    if (file->host >= 0) {
+        int result = set ? fcntl(file->host, F_SETFL, value & mask) : fcntl(file->host, F_GETFL);
+        return result < 0 ? -errno : set ? 0 : (file->flags & ~mask) | (result & mask);
+    }
+    struct file_state *state = file->state;
+    int error = lock_state(state);
+    if (error)
+        return error;
+    if (set)
+        state->status = value & mask;
+    int result = (file->flags & ~mask) | state->status;
+    pthread_mutex_unlock(&state->lock);
+    return set ? 0 : result;
+}
+
 static int64_t fd_control(struct guest *guest, int fd, int command, int value)
 {
     struct file *file = get_file(guest, fd);
@@ -336,12 +415,8 @@ static int64_t fd_control(struct guest *guest, int fd, int command, int value)
     case F_DUPFD_CLOEXEC:
         return dup_fd(guest, fd, -1, value, command == F_DUPFD_CLOEXEC ? FD_CLOEXEC : 0);
     case F_GETFL:
-        return file->flags;
     case F_SETFL:
-        if (file->host >= 0 && fcntl(file->host, F_SETFL, value & (O_APPEND | O_NONBLOCK)) == -1)
-            return -errno;
-        file->flags = (file->flags & ~(O_APPEND | O_NONBLOCK)) | (value & (O_APPEND | O_NONBLOCK));
-        return 0;
+        return fd_status(file, command == F_SETFL, value);
     case F_GETFD:
         return guest->fds[fd].flags;
     case F_SETFD:
@@ -463,11 +538,17 @@ static int64_t dirents(struct guest *guest, int fd, uint64_t dest, uint64_t size
     if ((error = volume_fdpath(&guest->volume, file->inode, path)))
         return error;
 
-    struct directory_buffer buffer = {.capacity = size < 65536 ? size : 65536,
-        .at = file->offset, .modern = modern};
+    struct directory_buffer buffer = {.capacity = size < 65536 ? size : 65536, .modern = modern};
     buffer.data = malloc(buffer.capacity ? buffer.capacity : 1);
     if (!buffer.data)
         return -ENOMEM;
+    struct file_state *state = file->state;
+    error = lock_state(state);
+    if (error) {
+        free(buffer.data);
+        return error;
+    }
+    buffer.at = state->offset;
     error = add_dirent(&buffer, ".", &node);
     if (!error)
         error = add_dirent(&buffer, "..", &node);
@@ -478,7 +559,8 @@ static int64_t dirents(struct guest *guest, int fd, uint64_t dest, uint64_t size
     if (!error)
         error = guest_write(guest, dest, buffer.data, buffer.length);
     if (!error)
-        file->offset = buffer.consumed;
+        state->offset = buffer.consumed;
+    pthread_mutex_unlock(&state->lock);
     free(buffer.data);
     return error ? error : (int64_t)buffer.length;
 }

@@ -1,0 +1,241 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "guest.h"
+#include "gui.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include "blink/machine.h"
+
+static void free_vector(char **vector)
+{
+    if (!vector)
+        return;
+    for (size_t i = 0; vector[i]; i++)
+        free(vector[i]);
+    free(vector);
+}
+
+static int copy_vector(struct guest *guest, uint64_t address, char ***result)
+{
+    enum { MAX_STRING = 65536, MAX_BYTES = 2 * 1024 * 1024 };
+    char **vector = calloc(XJ_VECTOR_LIMIT + 1, sizeof(*vector));
+    char *value = malloc(MAX_STRING);
+    int error = (!vector || !value) ? -ENOMEM : 0;
+    size_t bytes = 0;
+    for (size_t i = 0; !error && address; i++) {
+        uint64_t item;
+        error = guest_read(guest, &item, address + i * sizeof(item), sizeof(item));
+        if (error || !item)
+            break;
+        if (i == XJ_VECTOR_LIMIT) {
+            error = -E2BIG;
+            break;
+        }
+        error = guest_string(guest, item, value, MAX_STRING);
+        if (!error && (bytes += strlen(value) + 1) > MAX_BYTES)
+            error = -E2BIG;
+        if (!error) {
+            vector[i] = strdup(value);
+            if (!vector[i])
+                error = -ENOMEM;
+        }
+    }
+    free(value);
+    if (error)
+        free_vector(vector);
+    else
+        *result = vector;
+    return error;
+}
+
+static int64_t fork_guest(struct guest *guest)
+{
+    if (guest->vfork_pipe >= 0)
+        return -EINVAL;
+    size_t limit = sizeof(guest->children) / sizeof(guest->children[0]);
+    size_t slot = 0;
+    while (slot < limit && guest->children[slot])
+        slot++;
+    if (slot == limit)
+        return -EAGAIN;
+    int error = volume_disconnect(&guest->volume);
+    if (error)
+        return error;
+
+    pid_t parent = getpid();
+    pid_t child = fork();
+    int saved = errno;
+    if (!child) {
+        gui_close(guest, 1);
+        memset(guest->children, 0, sizeof(guest->children));
+        guest->parent_pid = parent;
+    } else if (child > 0) {
+        guest->children[slot] = child;
+    }
+    error = volume_reconnect(&guest->volume, child == 0);
+    if (error)
+        guest_exit(guest, 126);
+    return child < 0 ? -saved : child;
+}
+
+static int64_t vfork_guest(struct guest *guest)
+{
+    int notification[2];
+    if (pipe2(notification, O_CLOEXEC) < 0)
+        return -errno;
+    int64_t child = fork_guest(guest);
+    if (!child) {
+        close(notification[0]);
+        guest->vfork_pipe = notification[1];
+        return 0;
+    }
+    close(notification[1]);
+    if (child > 0) {
+        char ignored;
+        while (read(notification[0], &ignored, 1) < 0 && errno == EINTR)
+            continue;
+    }
+    close(notification[0]);
+    return child;
+}
+
+static int64_t exec_guest(struct guest *guest, const uint64_t args[6], bool inherit_env)
+{
+    char path[XJ_PATH];
+    char **argv = NULL, **env = NULL;
+    int error = guest_path(guest, AT_FDCWD, args[0], path);
+    if (!error)
+        error = copy_vector(guest, args[1], &argv);
+    if (!error)
+        error = copy_vector(guest, inherit_env ? guest->env_vector : args[2], &env);
+    if (!error && !argv[0]) {
+        argv[0] = strdup(path);
+        if (!argv[0])
+            error = -ENOMEM;
+    }
+
+    if (!error)
+        error = guest_stage_exec(guest, path, argv, env);
+    free_vector(argv);
+    free_vector(env);
+    if (error)
+        return error;
+    return 0;
+}
+
+static int64_t spawn_guest(struct guest *guest, const uint64_t args[6], bool inherit_env)
+{
+    // A private handshake reports exec errors before publishing the child PID.
+    int handshake[2];
+    if (pipe2(handshake, O_CLOEXEC) < 0)
+        return -errno;
+    int64_t child = fork_guest(guest);
+    if (child < 0) {
+        close(handshake[0]);
+        close(handshake[1]);
+        return child;
+    }
+    if (!child) {
+        close(handshake[0]);
+        int64_t result = exec_guest(guest, args, inherit_env);
+        if (!result) {
+            close(handshake[1]);
+            siglongjmp(guest->cpu->onhalt, 2);
+        }
+        ssize_t written;
+        do {
+            written = write(handshake[1], &result, sizeof(result));
+        } while (written < 0 && errno == EINTR);
+        close(handshake[1]);
+        guest_exit(guest, 127);
+    }
+
+    close(handshake[1]);
+    int64_t error;
+    ssize_t count;
+    do {
+        count = read(handshake[0], &error, sizeof(error));
+    } while (count < 0 && errno == EINTR);
+    close(handshake[0]);
+    if (!count)
+        return child;
+    if (count != sizeof(error))
+        error = -EIO;
+    int status;
+    while (waitpid((pid_t)child, &status, 0) < 0 && errno == EINTR)
+        continue;
+    for (size_t i = 0; i < sizeof(guest->children) / sizeof(guest->children[0]); i++) {
+        if (guest->children[i] == child)
+            guest->children[i] = 0;
+    }
+    return error;
+}
+
+static int64_t wait_guest(struct guest *guest, const uint64_t a[6])
+{
+    int options = (int)a[2];
+    if (options & ~(WNOHANG | WUNTRACED | WCONTINUED))
+        return -EINVAL;
+    if ((a[1] && guest_check(guest, a[1], sizeof(int), PROT_WRITE)) ||
+        (a[3] && guest_check(guest, a[3], sizeof(struct rusage), PROT_WRITE)))
+        return -EFAULT;
+    int status;
+    struct rusage usage;
+    pid_t pid = wait4((pid_t)a[0], &status, options, a[3] ? &usage : NULL);
+    if (pid <= 0)
+        return pid < 0 ? -errno : 0;
+    if (WIFEXITED(status) || WIFSIGNALED(status)) {
+        for (size_t i = 0; i < sizeof(guest->children) / sizeof(guest->children[0]); i++) {
+            if (guest->children[i] == pid)
+                guest->children[i] = 0;
+        }
+    }
+    if (a[1])
+        guest_write(guest, a[1], &status, sizeof(status));
+    if (a[3])
+        guest_write(guest, a[3], &usage, sizeof(usage));
+    return pid;
+}
+
+int64_t process_call(struct guest *guest, uint64_t number, const uint64_t a[6])
+{
+    switch (number) {
+    case 57: case 7389:
+        return fork_guest(guest);
+    case 58:
+        return vfork_guest(guest);
+    case 59: case 7390: {
+        int64_t error = exec_guest(guest, a, false);
+        if (error)
+            return error;
+        siglongjmp(guest->cpu->onhalt, 2);
+    }
+    case 61:
+        return wait_guest(guest, a);
+    case 62: {
+        pid_t pid = (pid_t)a[0];
+        if (pid <= 0 || a[1] >= NSIG)
+            return -EINVAL;
+        bool owned = pid == getpid();
+        for (size_t i = 0; !owned && i < sizeof(guest->children) / sizeof(guest->children[0]); i++)
+            owned = guest->children[i] == pid;
+        if (!owned)
+            return -ESRCH;
+        return kill(pid, (int)a[1]) < 0 ? -errno : 0;
+    }
+    case 7439:
+        return spawn_guest(guest, (const uint64_t[6]){a[0]}, true);
+    case 7451: case 7499: case 7520:
+        return spawn_guest(guest, a, number != 7520);
+    default:
+        return XJ_UNHANDLED;
+    }
+}

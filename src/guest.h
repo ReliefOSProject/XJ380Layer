@@ -27,12 +27,16 @@ struct run_options {
 
 struct guest {
     struct Machine *cpu;
+    struct Machine *replacement;
     int status;
     int trace;
     int parent_pid;
+    int vfork_pipe;
     struct volume volume;
     struct gui *gui;
     struct rtld *rtld;
+    uint64_t initializer[6];
+    uint64_t env_vector;
     uint64_t function_stack;
     unsigned call_depth;
     struct file_view *views;
@@ -41,13 +45,15 @@ struct guest {
     const struct run_options *options;
     uint64_t brk_base;
     uint64_t program_break;
+    pid_t children[128];
 };
 
 int file_image(const char *path, void **image, size_t *size);
 int guest_execute(const void *image, size_t size, char *const argv[], char *const env[],
                   const struct run_options *options);
 int guest_load(struct guest *guest, const void *image, size_t size,
-               char *const argv[], char *const env[]);
+               const char *name, char *const argv[], char *const env[]);
+int guest_stage_exec(struct guest *, const char *, char *const argv[], char *const env[]);
 int guest_check(struct guest *, uint64_t address, size_t size, int prot);
 int guest_read(struct guest *guest, void *out, uint64_t address, size_t size);
 int guest_write(struct guest *guest, uint64_t address, const void *data, size_t size);
@@ -56,6 +62,7 @@ uint64_t guest_alloc(struct guest *guest, uint64_t bytes, int prot);
 int guest_release(struct guest *guest, uint64_t addr, uint64_t bytes);
 int64_t system_call(struct guest *, uint64_t, const uint64_t[6]);
 int64_t memory_call(struct guest *, uint64_t, const uint64_t[6]);
+int64_t process_call(struct guest *, uint64_t, const uint64_t[6]);
 int64_t guest_call(struct guest *, uint64_t, const uint64_t[6]);
 _Noreturn void guest_exit(struct guest *guest, int status);
 
