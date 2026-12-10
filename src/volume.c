@@ -66,6 +66,75 @@ static int transaction_end(struct volume *volume, int result)
     return error;
 }
 
+#define BUNDLE_ASSET(name) \
+    extern const unsigned char bundle_##name[], bundle_##name##_end[]
+BUNDLE_ASSET(files);
+BUNDLE_ASSET(terminal);
+BUNDLE_ASSET(background);
+BUNDLE_ASSET(folder_icon);
+BUNDLE_ASSET(terminal_icon);
+
+static int bundle_revision(struct volume *volume, int *revision)
+{
+    sqlite3_stmt *stmt;
+    int error = prepare(volume, &stmt, "PRAGMA user_version");
+    if (!error) {
+        int rc = sqlite3_step(stmt);
+        if (rc == SQLITE_ROW)
+            *revision = sqlite3_column_int(stmt, 0);
+        else
+            error = rc == SQLITE_DONE ? -EIO : sql_error(rc);
+        sqlite3_finalize(stmt);
+    }
+    return error;
+}
+
+static int seed_bundle(struct volume *volume)
+{
+    int revision = 0;
+    int error = bundle_revision(volume, &revision);
+    if (error || revision >= 1)
+        return error;
+    error = exec_sql(volume, "BEGIN IMMEDIATE");
+    if (error)
+        return error;
+    error = bundle_revision(volume, &revision);
+    if (error || revision >= 1)
+        return transaction_end(volume, error);
+
+    error = exec_sql(volume,
+        "INSERT OR IGNORE INTO nodes(path,mode) VALUES"
+        " ('/apps/system/fmanager',16877),('/apps/system/shell',16877),"
+        " ('/system/resources/image',16877),('/system/resources/icon',16877);");
+
+    static const struct {
+        const char *path;
+        const unsigned char *start, *end;
+        int mode;
+    } assets[] = {
+        {"/apps/system/fmanager/fmanager.elf", bundle_files, bundle_files_end, S_IFREG | 0755},
+        {"/apps/system/shell/shell.elf", bundle_terminal, bundle_terminal_end, S_IFREG | 0755},
+        {"/system/resources/image/fm_bg.png", bundle_background, bundle_background_end, S_IFREG | 0644},
+        {"/system/resources/icon/folder.png", bundle_folder_icon, bundle_folder_icon_end, S_IFREG | 0644},
+        {"/system/resources/icon/terminal.png", bundle_terminal_icon, bundle_terminal_icon_end, S_IFREG | 0644},
+    };
+    for (size_t i = 0; !error && i < sizeof(assets) / sizeof(*assets); i++) {
+        sqlite3_stmt *stmt;
+        error = prepare(volume, &stmt, "INSERT OR IGNORE INTO nodes(path,mode,data) VALUES(?,?,?)");
+        if (!error) {
+            bind_path(stmt, 1, assets[i].path);
+            sqlite3_bind_int(stmt, 2, assets[i].mode);
+            sqlite3_bind_blob(stmt, 3, assets[i].start,
+                              (int)((uintptr_t)assets[i].end - (uintptr_t)assets[i].start),
+                              SQLITE_STATIC);
+            error = finish(stmt);
+        }
+    }
+    if (!error)
+        error = exec_sql(volume, "PRAGMA user_version=1");
+    return transaction_end(volume, error);
+}
+
 static int mkdir_host(const char *path)
 {
     if (mkdir(path, 0700) == 0)
@@ -187,6 +256,8 @@ int volume_open(struct volume *volume)
         if (!error && fcntl(volume->lock, F_SETLK, &lock) == -1)
             error = -errno;
     }
+    if (!error)
+        error = seed_bundle(volume);
     if (error)
         volume_close(volume);
     return error;

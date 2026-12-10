@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 always-y := xj380
 ccflags-y += $(GUI_CFLAGS)
-xj380_objects := main.o guest.o elf.o syscall.o volume.o files.o memory.o xapi_file.o gui.o system.o
+xj380_objects := main.o guest.o elf.o syscall.o volume.o files.o memory.o xapi_file.o gui.o system.o bundle.o
+asflags-y += -Wa,-I$(VPATH)/bundle
+$(obj)/bundle.o: $(addprefix $(VPATH)/bundle/,fmanager.elf shell.elf fm_bg.png folder.png terminal.png)
 
 quiet_cmd_xj_link = LD      $@
       cmd_xj_link = $(CC) $(XJ_LDFLAGS) -o $@ $(real-prereqs) -Wl,--wrap=OpSyscall -pthread -lm -lsqlite3 $(GUI_LIBS)

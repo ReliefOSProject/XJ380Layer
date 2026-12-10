@@ -55,6 +55,10 @@ install: all
 	$(Q)install -Dm755 '$(output)/src/xj380' '$(DESTDIR)$(BINDIR)/xj380'
 	$(Q)install -Dm644 '$(project)/LICENSE' '$(DESTDIR)$(DATADIR)/licenses/xj380layer/LICENSE'
 	$(Q)install -Dm644 '$(blink)/LICENSE' '$(DESTDIR)$(DATADIR)/licenses/xj380layer/Blink'
+	$(Q)install -Dm644 '$(project)/bundle/NOTICE.md' '$(DESTDIR)$(DATADIR)/licenses/xj380layer/XJ380-bundle.md'
+	$(Q)install -Dm644 '$(project)/bundle/SHA256SUMS' '$(DESTDIR)$(DATADIR)/licenses/xj380layer/SHA256SUMS'
+	$(Q)install -m644 '$(project)'/bundle/licenses/* '$(DESTDIR)$(DATADIR)/licenses/xj380layer/'
 
 check: all
+	$(Q)cd '$(project)/bundle' && sha256sum -c SHA256SUMS
 	$(Q)sh '$(project)/tests/static.sh' '$(output)' '$(CC)'
