@@ -79,6 +79,7 @@ static int64_t fork_guest(struct guest *guest)
     if (!child) {
         gui_close(guest, 1);
         clipboard_close(guest, true);
+        terminal_reset(guest);
         memset(guest->children, 0, sizeof(guest->children));
         guest->parent_pid = parent;
     } else if (child > 0) {
@@ -139,19 +140,40 @@ static int64_t exec_guest(struct guest *guest, const uint64_t args[6], bool inhe
 
 static int64_t spawn_guest(struct guest *guest, const uint64_t args[6], bool inherit_env)
 {
+    int terminal[2];
+    int error = terminal_pair(guest, terminal);
+    if (error)
+        return error;
     // A private handshake reports exec errors before publishing the child PID.
     int handshake[2];
-    if (pipe2(handshake, O_CLOEXEC) < 0)
-        return -errno;
+    if (pipe2(handshake, O_CLOEXEC) < 0) {
+        error = -errno;
+        if (terminal[0] >= 0) {
+            close(terminal[0]);
+            close(terminal[1]);
+        }
+        return error;
+    }
     int64_t child = fork_guest(guest);
+    if (terminal[0] >= 0)
+        close(terminal[child == 0 ? 0 : 1]);
     if (child < 0) {
         close(handshake[0]);
         close(handshake[1]);
+        if (terminal[0] >= 0)
+            close(terminal[0]);
         return child;
     }
     if (!child) {
         close(handshake[0]);
-        int64_t result = exec_guest(guest, args, inherit_env);
+        int64_t result = 0;
+        if (terminal[1] >= 0) {
+            result = files_redirect_stdio(guest, terminal[1]);
+            close(terminal[1]);
+            guest->terminal_child = !result;
+        }
+        if (!result)
+            result = exec_guest(guest, args, inherit_env);
         if (!result) {
             close(handshake[1]);
             siglongjmp(guest->cpu->onhalt, 2);
@@ -165,16 +187,21 @@ static int64_t spawn_guest(struct guest *guest, const uint64_t args[6], bool inh
     }
 
     close(handshake[1]);
-    int64_t error;
+    int64_t child_error;
     ssize_t count;
     do {
-        count = read(handshake[0], &error, sizeof(error));
+        count = read(handshake[0], &child_error, sizeof(child_error));
     } while (count < 0 && errno == EINTR);
     close(handshake[0]);
-    if (!count)
+    if (!count) {
+        if (terminal[0] >= 0)
+            guest->terminal_master = terminal[0];
         return child;
-    if (count != sizeof(error))
-        error = -EIO;
+    }
+    if (terminal[0] >= 0)
+        close(terminal[0]);
+    if (count != sizeof(child_error))
+        child_error = -EIO;
     int status;
     while (waitpid((pid_t)child, &status, 0) < 0 && errno == EINTR)
         continue;
@@ -182,7 +209,7 @@ static int64_t spawn_guest(struct guest *guest, const uint64_t args[6], bool inh
         if (guest->children[i] == child)
             guest->children[i] = 0;
     }
-    return error;
+    return child_error;
 }
 
 static int64_t wait_guest(struct guest *guest, const uint64_t a[6])

@@ -149,6 +149,31 @@ int files_init(struct guest *guest)
     return 0;
 }
 
+int files_redirect_stdio(struct guest *guest, int tty)
+{
+    struct file *files[3];
+    for (int fd = 0; fd < 3; fd++) {
+        int copy = fcntl(tty, F_DUPFD_CLOEXEC, 3);
+        int error = copy < 0 ? -errno : 0;
+        files[fd] = error ? NULL : malloc(sizeof(*files[fd]));
+        if (!files[fd]) {
+            if (copy >= 0)
+                close(copy);
+            for (int i = 0; i < fd; i++) {
+                close(files[i]->host);
+                free(files[i]);
+            }
+            return error ? error : -ENOMEM;
+        }
+        *files[fd] = (struct file){.host = copy, .flags = fd ? O_WRONLY : O_RDONLY, .refs = 1};
+    }
+    for (int fd = 0; fd < 3; fd++) {
+        fd_close(guest, fd);
+        guest->fds[fd].file = files[fd];
+    }
+    return 0;
+}
+
 void files_close(struct guest *guest, bool exec_only)
 {
     for (int fd = 0; fd < XJ_FDS; fd++) {

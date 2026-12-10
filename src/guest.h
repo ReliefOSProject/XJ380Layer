@@ -20,6 +20,7 @@ enum {
     XJ_VECTOR_LIMIT = 4096,
     XJ_CALL_STACK_SIZE = 128 * 1024,
     XJ_THREAD_LIMIT = 64,
+    XJ_TERMINAL_BYTES = 1024,
 };
 
 #define XJ_ADDRESS_LIMIT UINT64_C(0x800000000000)
@@ -37,6 +38,10 @@ struct guest {
     int trace;
     int parent_pid;
     int vfork_pipe;
+    int terminal_master;
+    bool terminal_owner, terminal_child;
+    size_t terminal_input_size;
+    char terminal_input[XJ_TERMINAL_BYTES];
     struct volume volume;
     struct gui *gui;
     struct rtld *rtld;
@@ -75,6 +80,9 @@ int guest_release(struct guest *guest, uint64_t addr, uint64_t bytes);
 int64_t system_call(struct guest *, uint64_t, const uint64_t[6]);
 int64_t memory_call(struct guest *, uint64_t, const uint64_t[6]);
 int64_t process_call(struct guest *, uint64_t, const uint64_t[6]);
+int64_t terminal_call(struct guest *, uint64_t, const uint64_t[6]);
+int terminal_pair(struct guest *, int pair[2]);
+void terminal_reset(struct guest *);
 int64_t network_call(struct guest *, uint64_t, const uint64_t[6]);
 int resolve_name(char *, char *, size_t);
 int64_t thread_call(struct guest *, uint64_t, const uint64_t[6]);

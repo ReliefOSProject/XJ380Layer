@@ -28,6 +28,7 @@ struct fd_entry {
 };
 
 int files_init(struct guest *);
+int files_redirect_stdio(struct guest *, int tty);
 void xapi_files_reset(struct guest *);
 void files_close(struct guest *, bool exec_only);
 int fd_add(struct guest *, int host, int64_t inode, int flags);

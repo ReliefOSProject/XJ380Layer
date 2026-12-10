@@ -227,6 +227,7 @@ static int run_cpu(struct guest *guest)
         case 2:
             gui_close(guest, 0);
             clipboard_close(guest, false);
+            terminal_reset(guest);
             xapi_files_reset(guest);
             files_close(guest, true);
             threads_close(guest);
@@ -254,6 +255,7 @@ int guest_execute(const void *image, size_t size, char *const argv[], char *cons
         return -ENOMEM;
     guest->trace = getenv("XJ380_TRACE") != NULL;
     guest->vfork_pipe = -1;
+    guest->terminal_master = -1;
     guest->options = options;
     int result = volume_open(&guest->volume);
     if (result) {
@@ -294,6 +296,7 @@ int guest_execute(const void *image, size_t size, char *const argv[], char *cons
 out:
     gui_close(guest, 0);
     clipboard_close(guest, false);
+    terminal_reset(guest);
     rtld_close(guest);
     xapi_files_reset(guest);
     files_close(guest, false);

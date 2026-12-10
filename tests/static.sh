@@ -38,7 +38,9 @@ printf '%s\n' 'Concurrent append and restart persistence passed'
     -o "$output/tests/process.elf" "$src/process.c"
 "$output/src/xj380" --import "$output/tests/process.elf" /user/process.elf
 "$output/src/xj380" --guest /user/process.elf
+"$output/src/xj380" --guest /user/process.elf terminal
 printf '%s\n' 'Fork, exec, vfork, spawn, wait and inherited descriptor state passed'
+printf '%s\n' 'Terminal spawned a guest ELF with bidirectional PTY stdio'
 
 "$compiler" -nostdlib -static -no-pie -fno-stack-protector -Wl,-Ttext=0x200000 \
     -o "$output/tests/network.elf" "$src/network.c"

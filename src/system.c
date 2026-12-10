@@ -229,13 +229,6 @@ int64_t system_call(struct guest *guest, uint64_t number, const uint64_t a[6])
         char path[XJ_PATH];
         return guest_path(guest, -100, a[0], path);
     }
-    case 3801:
-        return 1;
-    case UINT64_C(128956723895689204):
-    case UINT64_C(128956723895689206):
-    case UINT64_C(128956723895689207):
-    case UINT64_C(128956723895689208):
-        return 0;
     default:
         return XJ_UNHANDLED;
     }
