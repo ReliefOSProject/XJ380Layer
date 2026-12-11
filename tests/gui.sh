@@ -16,6 +16,15 @@ done
 xj380=$output/src/xj380
 "$xj380" "$output/tests/paint.elf"
 printf '%s\n' 'Partial paints, native PNGs, and fullscreen windows passed'
+
+src=$(dirname "$0")
+"$compiler" -nostdlib -fPIC -pie -ffreestanding -fno-stack-protector \
+    -Wl,--dynamic-linker,/system/lib/ld-xj380-x86_64.so.1,-z,now \
+    -o "$output/tests/dynamic-text.elf" "$src/dynamic-text.c" "$src/../src/native_abi.S" \
+    -L"$output/src" -l:libxapi.so.1
+"$xj380" "$output/tests/dynamic-text.elf"
+printf '%s\n' 'Dynamic XAPI font metrics, UTF-8 caret positioning and clipped drawing passed'
+
 probe=$output/tests/clipboard.elf
 "$xj380" "$probe"
 printf '%s' 'from host!' | xsel --clipboard --input

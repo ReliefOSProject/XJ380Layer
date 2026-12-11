@@ -76,14 +76,15 @@ nonzero status in job order.
   I/O streams and formatted output, descriptor I/O,
   process creation and waiting, shared-address-space `clone` threads, TLS,
   in-process futex waits and wakes, signals, clocks, TCP, UDP and DNS.
-- X11 windows, raster and SVG drawing, text and controls, native file dialogs,
+- X11 windows, raster and SVG drawing, built-in XAPI fonts with text metrics
+  and caret positioning, controls, native file dialogs,
   XIM, clipboard, animations, notifications, display size queries, and ALSA PCM
   playback.
 - The application set and individual XAPI families have different coverage.
   XJ380 account elevation, protected screen capture, system administration,
   and global XJ380 IME engines remain outside the current implementation.
   XAPI features that rely on additional guest resources require those files
-  in the volume.
+  in the volume. Dynamic loading of guest font files is pending.
 
 Set `XJ380_TRACE=1` to log guest syscall numbers and return values. For a
 compatibility report, include the application revision, how it was launched,

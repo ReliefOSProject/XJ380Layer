@@ -2,6 +2,7 @@
 #include "guest.h"
 #include "gui.h"
 #include "clipboard.h"
+#include "xapi_text.h"
 
 #include <X11/Xatom.h>
 #include <X11/Xlib.h>
@@ -160,7 +161,8 @@ static PangoLayout *text_layout(cairo_t *cr, const char *text, int pixels, int f
 {
     PangoLayout *layout = pango_cairo_create_layout(cr);
     PangoFontDescription *desc = pango_font_description_from_string(
-        font == 1 ? "monospace" : font == 3 ? "sans-serif bold" : font == 2 ? "sans-serif light" : "sans-serif");
+        font == TEXT_MONO ? "monospace" : font == TEXT_BOLD ? "sans-serif bold" :
+        font == TEXT_LIGHT ? "sans-serif light" : "sans-serif");
     if (pixels < 6)
         pixels = 6;
     if (pixels > 512)
@@ -1613,21 +1615,6 @@ void gui_poll(struct guest *guest)
     }
 }
 
-struct text_request {
-    uint32_t size, version, operation, flags;
-    uint64_t handle, text, result;
-    uint32_t font, pixels, unit, anchor, reference, reserved;
-    int32_t x, y, clip_x, clip_y, clip_width, clip_height;
-    uint32_t rgb, offset;
-};
-
-struct text_metrics {
-    uint32_t size, version;
-    int32_t ascent, descent, gap, height, ref_top, ref_bottom, xheight, chwidth;
-    int32_t advance, left, top, right, bottom;
-    uint32_t glyphs;
-};
-
 static int layout_text(struct guest *guest, uint64_t address)
 {
     struct text_request request;
@@ -1635,11 +1622,22 @@ static int layout_text(struct guest *guest, uint64_t address)
     if (error)
         return error;
     if (request.version < 1 || request.version > 2 || request.size < sizeof(request) ||
-        request.operation > 3 || !request.pixels || request.pixels > 512)
+        request.operation > TEXT_CARET || !request.style.pixels || request.style.pixels > 512)
+        return -EINVAL;
+
+    char text[8192] = "";
+    if (request.operation != TEXT_FONT_METRICS) {
+        error = guest_string(guest, request.text, text, sizeof(text));
+        if (error)
+            return error;
+    }
+    if (request.operation == TEXT_CARET &&
+        (request.offset > strlen(text) || ((unsigned char)text[request.offset] & 0xc0) == 0x80 ||
+         !g_utf8_validate(text, -1, NULL)))
         return -EINVAL;
 
     struct window *window = by_handle(guest->gui, request.handle);
-    if (request.operation == 2 && !window)
+    if (request.operation == TEXT_DRAW && !window)
         return -EINVAL;
     cairo_surface_t *surface = window ? (window->paint_handle == request.handle ? window->paint : window->pixels)
         : cairo_image_surface_create(CAIRO_FORMAT_RGB24, 1, 1);
@@ -1647,39 +1645,33 @@ static int layout_text(struct guest *guest, uint64_t address)
     if (!window)
         cairo_surface_destroy(surface);
 
-    char text[8192] = "";
-    if (request.operation != 0)
-        error = guest_string(guest, request.text, text, sizeof(text));
-    if (error) {
-        cairo_destroy(cr);
-        return error;
-    }
-    PangoLayout *layout = text_layout(cr, text, request.pixels, request.font);
+    PangoLayout *layout = text_layout(cr, text, request.style.pixels, request.style.font);
     PangoRectangle ink, logical;
     pango_layout_get_pixel_extents(layout, &ink, &logical);
     int baseline = PANGO_PIXELS(pango_layout_get_baseline(layout));
-    int top = request.anchor == 1 ? -baseline : 0;
+    int top = request.style.anchor == TEXT_BASELINE ? -baseline : 0;
     struct text_metrics metrics = {
         .size = sizeof(metrics), .version = 1, .ascent = baseline,
         .descent = logical.height - baseline, .height = logical.height,
         .ref_top = -baseline, .ref_bottom = logical.height - baseline,
-        .xheight = (int32_t)(request.pixels * 0.55), .chwidth = (int32_t)(request.pixels * 0.60),
+        .xheight = (int32_t)(request.style.pixels * 0.55), .chwidth = (int32_t)(request.style.pixels * 0.60),
         .advance = logical.width, .left = ink.x, .top = ink.y + top,
         .right = ink.x + ink.width, .bottom = ink.y + top + ink.height,
         .glyphs = (uint32_t)g_utf8_strlen(pango_layout_get_text(layout), -1),
     };
-    if (request.operation == 2) {
-        if (request.flags & 1) {
-            cairo_rectangle(cr, request.clip_x, request.clip_y, request.clip_width, request.clip_height);
+    if (request.operation == TEXT_DRAW) {
+        if (request.flags & TEXT_CLIP) {
+            const struct text_rect *clip = &request.clip;
+            cairo_rectangle(cr, clip->x, clip->y, clip->width, clip->height);
             cairo_clip(cr);
         }
         color(cr, request.rgb, true);
-        cairo_move_to(cr, request.x - ((request.flags & 2) ? ink.x : 0), (double)request.y + top);
+        cairo_move_to(cr, (double)request.x - ((request.flags & TEXT_INK_LEFT) ? ink.x : 0),
+                      (double)request.y + top);
         pango_cairo_show_layout(cr, layout);
-    } else if (request.operation == 3) {
+    } else if (request.operation == TEXT_CARET) {
         PangoRectangle cursor;
-        int offset = request.offset <= strlen(text) ? (int)request.offset : (int)strlen(text);
-        pango_layout_get_cursor_pos(layout, offset, &cursor, NULL);
+        pango_layout_get_cursor_pos(layout, request.offset, &cursor, NULL);
         metrics.advance = PANGO_PIXELS(cursor.x);
     }
     if (request.result)
@@ -2370,7 +2362,7 @@ int64_t gui_call(struct guest *guest, uint64_t number, const uint64_t a[6])
         return clipboard_window_call(guest, a);
     case 7494:
         return paint_call(guest, a);
-    case 7504:
+    case TEXT_LAYOUT_SYSCALL:
         return layout_text(guest, a[0]);
     case 7410: case 7411: case 7432:
     case 7456: case 7457: case 7458: case 7460: case 7461: case 7462:
