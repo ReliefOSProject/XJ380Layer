@@ -22,6 +22,7 @@ enum {
 struct guest_font_resource {
     int fd;
     uint64_t size;
+    unsigned references;
     char family[256];
 };
 
@@ -101,6 +102,37 @@ static int write_font_file(int fd, const void *image, size_t size)
         size -= (size_t)written;
     }
     return lseek(fd, 0, SEEK_SET) < 0 ? -errno : 0;
+}
+
+static int refresh_font_map(struct guest_fonts *fonts)
+{
+    if (!fonts->map)
+        return 0;
+    FcConfig *config = pango_fc_font_map_get_config(PANGO_FC_FONT_MAP(fonts->map));
+    if (!config)
+        return -EIO;
+    FcConfigAppFontClear(config);
+    for (size_t i = 0; i < GUEST_FONT_COUNT; i++) {
+        struct guest_font_resource *resource = &fonts->resources[i];
+        if (!resource->references)
+            continue;
+        char descriptor[64];
+        int error = font_descriptor(resource->fd, descriptor);
+        if (error || !FcConfigAppFontAddFile(config, (const FcChar8 *)descriptor))
+            return error ? error : -EIO;
+    }
+    if (!FcConfigBuildFonts(config))
+        return -EIO;
+    pango_fc_font_map_config_changed(PANGO_FC_FONT_MAP(fonts->map));
+    pango_fc_font_map_cache_clear(PANGO_FC_FONT_MAP(fonts->map));
+    for (size_t i = 0; i < GUEST_FONT_COUNT; i++) {
+        struct guest_font_resource *resource = &fonts->resources[i];
+        if (resource->fd < 0 || resource->references)
+            continue;
+        close(resource->fd);
+        *resource = (struct guest_font_resource){.fd = -1};
+    }
+    return 0;
 }
 
 static int load_font_resource(struct guest *guest, struct guest_fonts *fonts, unsigned role)
@@ -208,9 +240,6 @@ int guest_font_load(struct guest *guest, const char *name, uint64_t output)
     struct guest_fonts *fonts = font_state(guest);
     if (!fonts)
         return -ENOMEM;
-    error = load_font_resource(guest, fonts, (unsigned)role);
-    if (error)
-        return error;
     struct guest_font_handle *slot = NULL;
     for (size_t i = 0; i < GUEST_FONT_HANDLE_LIMIT; i++)
         if (!fonts->handles[i].value) {
@@ -219,16 +248,23 @@ int guest_font_load(struct guest *guest, const char *name, uint64_t output)
         }
     if (!slot || !fonts->next_handle)
         return -ENFILE;
+    error = load_font_resource(guest, fonts, (unsigned)role);
+    if (error)
+        return error;
 
     uint64_t handle = fonts->next_handle++;
     *slot = (struct guest_font_handle){.value = handle, .resource = (unsigned)role};
+    fonts->resources[role].references++;
     struct xapi_ttf font = {
         .size = sizeof(font), .version = 1, .handle = handle,
         .font = (unsigned)role, .file_size = fonts->resources[role].size,
     };
     error = guest_write(guest, output, &font, sizeof(font));
-    if (error)
+    if (error) {
         *slot = (struct guest_font_handle){0};
+        fonts->resources[role].references--;
+        refresh_font_map(fonts);
+    }
     return error;
 }
 
@@ -245,10 +281,16 @@ int guest_font_unload(struct guest *guest, uint64_t address)
     if (font.size != sizeof(font) || font.version != 1 || !font.handle || font.reserved)
         return -EBADF;
     struct guest_font_handle *handle = guest->fonts ? find_handle(guest->fonts, font.handle) : NULL;
-    if (!handle)
+    if (!handle || handle->resource >= GUEST_FONT_COUNT)
         return -EBADF;
+    struct guest_fonts *fonts = guest->fonts;
+    struct guest_font_resource *resource = &fonts->resources[handle->resource];
     *handle = (struct guest_font_handle){0};
-    return guest_write(guest, address, &empty, sizeof(empty));
+    if (resource->references)
+        resource->references--;
+    error = guest_write(guest, address, &empty, sizeof(empty));
+    int release_error = resource->references ? 0 : refresh_font_map(fonts);
+    return error ? error : release_error;
 }
 
 const char *guest_font_family(struct guest *guest, uint64_t handle, PangoFontMap **map)
@@ -267,8 +309,12 @@ const char *guest_font_family(struct guest *guest, uint64_t handle, PangoFontMap
 
 void guest_fonts_exec(struct guest *guest)
 {
-    if (guest->fonts)
+    if (guest->fonts) {
         memset(guest->fonts->handles, 0, sizeof(guest->fonts->handles));
+        for (size_t i = 0; i < GUEST_FONT_COUNT; i++)
+            guest->fonts->resources[i].references = 0;
+        refresh_font_map(guest->fonts);
+    }
 }
 
 void guest_fonts_close(struct guest *guest)

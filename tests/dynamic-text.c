@@ -97,6 +97,10 @@ static int test_text(void)
         xapi_GetTextMetricsSpecify(&stale, &specified, sample, &specified_metrics) != -EBADF ||
         xapi_UninstallTextSpecify(&stale) != -EBADF)
         return 12;
+    if (xapi_LoadTextSpecify("XJ380L.ttf", &font) ||
+        xapi_GetTextMetricsSpecify(&font, &specified, sample, &specified_metrics) ||
+        xapi_UninstallTextSpecify(&font))
+        return 13;
     return 0;
 }
 
