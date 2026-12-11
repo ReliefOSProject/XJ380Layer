@@ -58,7 +58,7 @@ for hash_style in both gnu; do
         -L"$output/src" -l:libxapi.so.1
     "$output/src/xj380" "$fixture"
 done
-printf '%s\n' 'Dynamic file and directory operations and XAPI mount queries passed with both hash styles'
+printf '%s\n' 'Dynamic file operations, POSIX umask and XAPI mount queries passed with both hash styles'
 
 "$compiler" -nostdlib -fPIC -pie -ffreestanding -fno-stack-protector \
     -Wl,--dynamic-linker,/system/lib/ld-xj380-x86_64.so.1,-z,now \

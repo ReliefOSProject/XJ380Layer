@@ -53,8 +53,28 @@ static int check_directory(void)
     return opendir("sample") || errno != ENOTDIR ? 4 : 0;
 }
 
+static int check_umask(void)
+{
+    if (enter_syscall(95, 0022, 0, 0, 0, 0, 0) != 0022 ||
+        enter_syscall(95, 0027, 0, 0, 0, 0, 0) != 0022)
+        return 1;
+    int file = open("/user/umask-file", O_CREAT | O_EXCL | O_WRONLY, 0666);
+    struct stat info;
+    if (file < 0 || fstat(file, &info) || (info.st_mode & 0777) != 0640 || close(file))
+        return 2;
+    if (mkdir("/user/umask-directory", 0777) || stat("/user/umask-directory", &info) ||
+        (info.st_mode & 0777) != 0750)
+        return 3;
+    if (enter_syscall(95, 0022, 0, 0, 0, 0, 0) != 0027 ||
+        unlink("/user/umask-file") || rmdir("/user/umask-directory"))
+        return 4;
+    return 0;
+}
+
 static int test_files(void)
 {
+    if (check_umask())
+        return 20;
     int directory = open("/user", O_RDONLY | O_DIRECTORY);
     if (directory < 0 || mkdirat(directory, "shared-runtime", 0700))
         return 1;

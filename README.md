@@ -81,7 +81,8 @@ nonzero status in job order.
 - File and directory operations, POSIX directory streams, XAPI standard
   I/O streams and formatted output, descriptor I/O,
   process creation and waiting, shared-address-space `clone` threads, TLS,
-  in-process futex waits and wakes, signals, clocks, TCP, UDP and DNS.
+  in-process futex waits and wakes, signals, clocks, POSIX `umask`, TCP, UDP
+  and DNS.
 - X11 windows, raster and SVG drawing, built-in XAPI fonts with text metrics
   and caret positioning, controls, native file dialogs,
   XIM, clipboard, animations, notifications, display size queries, and ALSA PCM

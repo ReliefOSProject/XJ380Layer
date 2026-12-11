@@ -124,6 +124,11 @@ int64_t system_call(struct guest *guest, uint64_t number, const uint64_t a[6])
         return sleep_time(guest, a[0], a[1], CLOCK_MONOTONIC, 0);
     case 39:
         return getpid();
+    case 95: {
+        uint32_t previous = guest->file_mask;
+        guest->file_mask = (uint32_t)a[0] & 0777;
+        return previous;
+    }
     case 63: {
         const char names[6][65] = {"XJ380", "xj380layer", "XSK2.1", "XJ380Layer", "x86_64", ""};
         return guest_write(guest, a[0], names, sizeof(names));

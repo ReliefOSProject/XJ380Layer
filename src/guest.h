@@ -47,6 +47,7 @@ struct guest {
     int status;
     int trace;
     int parent_pid;
+    uint32_t file_mask;
     struct volume_task task;
     struct guest_sigaction signal_actions[XJ_SIGNAL_COUNT];
     struct saved_signal *signal_frames;

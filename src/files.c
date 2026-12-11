@@ -239,7 +239,7 @@ static int open_file(struct guest *guest, int dirfd, uint64_t address, int flags
     }
     struct node node;
     if (flags & O_CREAT)
-        error = volume_create(&guest->volume, path, S_IFREG | (mode & 0777),
+        error = volume_create(&guest->volume, path, S_IFREG | (mode & 0777 & ~guest->file_mask),
                               (flags & O_EXCL) != 0, &node);
     else
         error = volume_stat(&guest->volume, path, &node);
@@ -849,7 +849,8 @@ static int path_change(struct guest *guest, uint64_t number, const uint64_t a[6]
     switch (number) {
     case 83:
     case 258:
-        return volume_create(&guest->volume, path, S_IFDIR | ((unsigned)arg & 0777), true, &node);
+        return volume_create(&guest->volume, path,
+                             S_IFDIR | ((unsigned)arg & 0777 & ~guest->file_mask), true, &node);
     case 84:
     case 87:
     case 263:

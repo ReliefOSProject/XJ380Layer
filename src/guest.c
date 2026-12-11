@@ -262,6 +262,7 @@ int guest_execute(const void *image, size_t size, char *const argv[], char *cons
     guest->trace = getenv("XJ380_TRACE") != NULL;
     guest->vfork_pipe = -1;
     guest->terminal_master = -1;
+    guest->file_mask = 0022;
     guest->options = options;
     int result = volume_open(&guest->volume);
     if (result) {
