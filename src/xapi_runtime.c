@@ -12,6 +12,7 @@
 #include <sys/mman.h>
 #include <sys/select.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -375,21 +376,47 @@ int unsetenv(const char *name)
     return 0;
 }
 
+static mode_t creation_mode(int flags, va_list args)
+{
+    return flags & O_CREAT ? va_arg(args, unsigned int) : 0;
+}
+
 int open(const char *path, int flags, ...)
 {
-    mode_t mode = 0;
-    if (flags & O_CREAT) {
-        va_list args;
-        va_start(args, flags);
-        mode = va_arg(args, unsigned int);
-        va_end(args);
-    }
+    va_list args;
+    va_start(args, flags);
+    mode_t mode = creation_mode(flags, args);
+    va_end(args);
     return checked(enter_syscall(2, (uintptr_t)path, flags, mode, 0, 0, 0));
+}
+
+int openat(int dirfd, const char *path, int flags, ...)
+{
+    va_list args;
+    va_start(args, flags);
+    mode_t mode = creation_mode(flags, args);
+    va_end(args);
+    return checked(enter_syscall(257, dirfd, (uintptr_t)path, flags, mode, 0, 0));
+}
+
+int creat(const char *path, mode_t mode)
+{
+    return open(path, O_WRONLY | O_CREAT | O_TRUNC, mode);
 }
 
 int close(int fd)
 {
     return checked(enter_syscall(3, fd, 0, 0, 0, 0, 0));
+}
+
+int dup(int fd)
+{
+    return checked(enter_syscall(32, fd, 0, 0, 0, 0, 0));
+}
+
+int dup2(int fd, int replacement)
+{
+    return checked(enter_syscall(33, fd, replacement, 0, 0, 0, 0));
 }
 
 int pipe(int fds[2])
@@ -424,6 +451,16 @@ ssize_t write(int fd, const void *buffer, size_t size)
     return checked(enter_syscall(1, fd, (uintptr_t)buffer, size, 0, 0, 0));
 }
 
+ssize_t readv(int fd, const struct iovec *vectors, int count)
+{
+    return checked(enter_syscall(19, fd, (uintptr_t)vectors, count, 0, 0, 0));
+}
+
+ssize_t writev(int fd, const struct iovec *vectors, int count)
+{
+    return checked(enter_syscall(20, fd, (uintptr_t)vectors, count, 0, 0, 0));
+}
+
 off_t lseek(int fd, off_t offset, int whence)
 {
     return checked(enter_syscall(8, fd, offset, whence, 0, 0, 0));
@@ -434,14 +471,44 @@ int fsync(int fd)
     return checked(enter_syscall(74, fd, 0, 0, 0, 0, 0));
 }
 
+int fdatasync(int fd)
+{
+    return checked(enter_syscall(75, fd, 0, 0, 0, 0, 0));
+}
+
 int stat(const char *path, struct stat *out)
 {
     return checked(enter_syscall(4, (uintptr_t)path, (uintptr_t)out, 0, 0, 0, 0));
 }
 
+int lstat(const char *path, struct stat *out)
+{
+    return checked(enter_syscall(6, (uintptr_t)path, (uintptr_t)out, 0, 0, 0, 0));
+}
+
 int fstat(int fd, struct stat *out)
 {
     return checked(enter_syscall(5, fd, (uintptr_t)out, 0, 0, 0, 0));
+}
+
+int fstatat(int dirfd, const char *path, struct stat *out, int flags)
+{
+    return checked(enter_syscall(262, dirfd, (uintptr_t)path, (uintptr_t)out, flags, 0, 0));
+}
+
+int chmod(const char *path, mode_t mode)
+{
+    return checked(enter_syscall(90, (uintptr_t)path, mode, 0, 0, 0, 0));
+}
+
+int fchmod(int fd, mode_t mode)
+{
+    return checked(enter_syscall(91, fd, mode, 0, 0, 0, 0));
+}
+
+int access(const char *path, int mode)
+{
+    return checked(enter_syscall(21, (uintptr_t)path, mode, 0, 0, 0, 0));
 }
 
 int utimensat(int fd, const char *path, const struct timespec times[2], int flags)
@@ -457,6 +524,42 @@ int unlink(const char *path)
 int mkdir(const char *path, mode_t mode)
 {
     return checked(enter_syscall(83, (uintptr_t)path, mode, 0, 0, 0, 0));
+}
+
+int mkdirat(int dirfd, const char *path, mode_t mode)
+{
+    return checked(enter_syscall(258, dirfd, (uintptr_t)path, mode, 0, 0, 0));
+}
+
+int rmdir(const char *path)
+{
+    return checked(enter_syscall(84, (uintptr_t)path, 0, 0, 0, 0, 0));
+}
+
+int rename(const char *source, const char *destination)
+{
+    return checked(enter_syscall(82, (uintptr_t)source, (uintptr_t)destination, 0, 0, 0, 0));
+}
+
+int renameat(int source_fd, const char *source, int destination_fd, const char *destination)
+{
+    return checked(enter_syscall(264, source_fd, (uintptr_t)source, destination_fd,
+                                 (uintptr_t)destination, 0, 0));
+}
+
+int chdir(const char *path)
+{
+    return checked(enter_syscall(80, (uintptr_t)path, 0, 0, 0, 0, 0));
+}
+
+int fchdir(int fd)
+{
+    return checked(enter_syscall(81, fd, 0, 0, 0, 0, 0));
+}
+
+char *getcwd(char *buffer, size_t size)
+{
+    return checked(enter_syscall(79, (uintptr_t)buffer, size, 0, 0, 0, 0)) < 0 ? NULL : buffer;
 }
 
 pid_t getpid(void)
