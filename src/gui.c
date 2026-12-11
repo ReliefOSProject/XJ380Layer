@@ -14,6 +14,7 @@
 #include <librsvg/rsvg.h>
 #include <math.h>
 #include <pango/pangocairo.h>
+#include <png.h>
 #include <poll.h>
 #include <signal.h>
 #include <spawn.h>
@@ -1672,6 +1673,23 @@ static int layout_text(struct guest *guest, uint64_t address)
     return error;
 }
 
+static GdkPixbuf *load_png(const void *data, size_t size)
+{
+    png_image png = {.version = PNG_IMAGE_VERSION};
+    GdkPixbuf *picture = NULL;
+    if (png_image_begin_read_from_memory(&png, data, size) &&
+        png.width && png.width <= MAX_WIDTH && png.height && png.height <= MAX_HEIGHT) {
+        png.format = PNG_FORMAT_RGBA;
+        picture = gdk_pixbuf_new(GDK_COLORSPACE_RGB, TRUE, 8, png.width, png.height);
+        if (picture && !png_image_finish_read(&png, NULL, gdk_pixbuf_get_pixels(picture),
+                                              gdk_pixbuf_get_rowstride(picture), NULL)) {
+            g_clear_object(&picture);
+        }
+    }
+    png_image_free(&png);
+    return picture;
+}
+
 static GdkPixbuf *load_picture(struct guest *guest, uint64_t path_address)
 {
     char path[XJ_PATH];
@@ -1681,6 +1699,11 @@ static GdkPixbuf *load_picture(struct guest *guest, uint64_t path_address)
     size_t size;
     if (volume_image(&guest->volume, path, &data, &size))
         return NULL;
+    if (size >= 8 && !png_sig_cmp(data, 0, 8)) {
+        GdkPixbuf *picture = load_png(data, size);
+        free(data);
+        return picture;
+    }
     GInputStream *stream = g_memory_input_stream_new_from_data(data, size, free);
     GdkPixbuf *image = gdk_pixbuf_new_from_stream(stream, NULL, NULL);
     g_object_unref(stream);

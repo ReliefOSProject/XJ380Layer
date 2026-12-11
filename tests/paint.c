@@ -56,6 +56,15 @@ static int test_paint(void)
     if (surface <= 0 || call(7399, surface, 2, 2, 7, 7, background) ||
         paint(2, window, surface, 0) || pixel(window, 3, 4) != selection)
         return 6;
+
+    const char *picture = "/system/resources/image/fm_bg.png";
+    uint32_t width, height;
+    if (call(7440, (long)&width, (long)&height, (long)picture, 0, 0, 0) ||
+        width != 1012 || height != 125)
+        return 7;
+    if (call(7404, window, 0, 0, width, height, (long)picture) ||
+        pixel(window, 10, 10) != 0x1d4875)
+        return 8;
     return 0;
 }
 

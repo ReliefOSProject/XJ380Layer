@@ -15,7 +15,7 @@ done
 
 xj380=$output/src/xj380
 "$xj380" "$output/tests/paint.elf"
-printf '%s\n' 'Partial paint commits preserve untouched window pixels'
+printf '%s\n' 'Partial paint commits preserve untouched window pixels and native PNG drawing'
 probe=$output/tests/clipboard.elf
 "$xj380" "$probe"
 printf '%s' 'from host!' | xsel --clipboard --input

@@ -87,7 +87,8 @@ and the failing operation or syscall.
 
 Use a Linux x86-64 host with C and C++17 compilers, GNU Make, pkg-config,
 curl, tar, and coreutils. Install development headers for FLTK, SQLite, X11,
-Cairo, Pango, GdkPixbuf, GLib/GIO, json-c, librsvg (2.52 or newer), and ALSA.
+Cairo, Pango, GdkPixbuf, GLib/GIO, json-c, librsvg (2.52 or newer), libpng,
+and ALSA.
 The build uses the Linux 6.12 directory Kbuild rules and fixdep. The
 `check-gui` target also needs Xvfb, xauth, and xsel.
 
