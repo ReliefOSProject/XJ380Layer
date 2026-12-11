@@ -1,11 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "guest.h"
-#include "gui.h"
 #include "environment.h"
 
 #include <errno.h>
 #include <poll.h>
-#include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -13,8 +11,6 @@
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
-
-#include "blink/machine.h"
 
 static bool clock_id(uint64_t id)
 {
@@ -53,13 +49,8 @@ static int sleep_time(struct guest *guest, uint64_t source, uint64_t out, uint64
         return error;
     if (fields[0] < 0 || fields[1] < 0 || fields[1] >= 1000000000)
         return -EINVAL;
-    struct timespec value = {.tv_sec = fields[0], .tv_nsec = fields[1]}, left;
-    int result = clock_nanosleep((clockid_t)clock, flags, &value, &left);
-    if (result == EINTR && out && !flags) {
-        const int64_t remaining[] = {left.tv_sec, left.tv_nsec};
-        error = guest_write(guest, out, remaining, sizeof(remaining));
-    }
-    return error ? error : -result;
+    struct timespec value = {.tv_sec = fields[0], .tv_nsec = fields[1]};
+    return thread_sleep(guest, (clockid_t)clock, flags, value, out, false);
 }
 
 static int64_t console_input(struct guest *guest, uint64_t out, uint64_t size, bool line)
@@ -129,14 +120,10 @@ static int64_t random_bytes(struct guest *guest, uint64_t dest, uint64_t count, 
 int64_t system_call(struct guest *guest, uint64_t number, const uint64_t a[6])
 {
     switch (number) {
-    case 24:
-        return sched_yield() < 0 ? -errno : 0;
     case 35:
         return sleep_time(guest, a[0], a[1], CLOCK_MONOTONIC, 0);
     case 39:
         return getpid();
-    case 186: case 218:
-        return guest->active_thread ? guest->cpu->tid : getpid();
     case 63: {
         const char names[6][65] = {"XJ380", "xj380layer", "XSK2.1", "XJ380Layer", "x86_64", ""};
         return guest_write(guest, a[0], names, sizeof(names));
@@ -201,25 +188,9 @@ int64_t system_call(struct guest *guest, uint64_t number, const uint64_t a[6])
     case 7418:
         return console_input(guest, a[0], 1024, true);
     case 7430: {
-        uint64_t start = ticks();
-        uint64_t duration = a[0] > (UINT64_MAX - start) / 1000000 ?
-            UINT64_MAX - start : a[0] * 1000000;
-        uint64_t deadline = start + duration;
-        do {
-            bool pump = guest->gui && !guest->call_depth && !guest->active_thread;
-            if (pump)
-                gui_poll(guest);
-            uint64_t now = ticks();
-            if (now >= deadline)
-                break;
-            uint64_t left = deadline - now;
-            if (pump && left > 16000000)
-                left = 16000000;
-            struct timespec wait = {.tv_sec = left / 1000000000, .tv_nsec = left % 1000000000};
-            if (nanosleep(&wait, NULL) < 0)
-                return -errno;
-        } while (guest->gui);
-        return 0;
+        struct timespec wait = {.tv_sec = a[0] / 1000, .tv_nsec = a[0] % 1000 * 1000000};
+        bool pump = guest->gui && !guest->call_depth && !guest->active_thread;
+        return thread_sleep(guest, CLOCK_MONOTONIC, 0, wait, 0, pump);
     }
     case 7433: {
         time_t now = time(NULL);

@@ -1,14 +1,21 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "elf.h"
+#include "gui.h"
 
 #include <errno.h>
+#include <sched.h>
 #include <stdlib.h>
 #include <sys/mman.h>
+#include <time.h>
+#include <unistd.h>
 
 #include "blink/endian.h"
 #include "blink/machine.h"
 
 enum { STACK_SIZE = 1024 * 1024 + 2 * XJ_PAGE, DESTRUCTOR_LIMIT = 10816 };
+enum { THREAD_PAUSE_NS = 1000000, GUI_PAUSE_NS = 16000000, NS_PER_SECOND = 1000000000 };
+// Keep virtual TIDs outside the host PID range and within the Linux futex TID bits.
+enum { GUEST_TID_MAX = 0x3fffffff };
 
 struct tls_destructor {
     uint64_t function, object;
@@ -21,7 +28,10 @@ struct guest_thread {
     struct tls_destructor *destructors;
     size_t destructor_count;
     int64_t result;
-    bool running, finished, canceled, joining;
+    struct timespec wake_time;
+    clockid_t wake_clock;
+    bool sleeping, yielded;
+    bool native, running, finished, canceled, joining;
 };
 
 static void discard_destructors(struct tls_destructor *first)
@@ -70,6 +80,14 @@ bool thread_resources(const struct guest *guest)
     return false;
 }
 
+static size_t thread_slot(const struct guest *guest)
+{
+    size_t slot = 0;
+    while (slot < XJ_THREAD_LIMIT && guest->threads[slot])
+        slot++;
+    return slot;
+}
+
 static int create_thread(struct guest *guest, uint64_t handle, uint64_t entry, uint64_t argument)
 {
     if (!guest->rtld || !handle || !entry)
@@ -81,9 +99,7 @@ static int create_thread(struct guest *guest, uint64_t handle, uint64_t entry, u
     if (id)
         return -EBUSY;
 
-    size_t slot = 0;
-    while (slot < XJ_THREAD_LIMIT && guest->threads[slot])
-        slot++;
+    size_t slot = thread_slot(guest);
     if (slot == XJ_THREAD_LIMIT)
         return -EAGAIN;
     struct guest_thread *thread = calloc(1, sizeof(*thread));
@@ -117,6 +133,7 @@ static int create_thread(struct guest *guest, uint64_t handle, uint64_t entry, u
         return error;
     }
     thread->id = id;
+    thread->cpu->tid = GUEST_TID_MAX - (int)slot;
     thread->cpu->ip = entry;
     thread->cpu->fs.base = fs;
     Put64(thread->cpu->sp, stack);
@@ -124,6 +141,125 @@ static int create_thread(struct guest *guest, uint64_t handle, uint64_t entry, u
     Put64(thread->cpu->di, argument);
     guest->threads[slot] = thread;
     return 0;
+}
+
+static int clone_thread(struct guest *guest, const uint64_t a[6])
+{
+    const uint64_t shared = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD;
+    const uint64_t supported = shared | CLONE_SYSVSEM | CLONE_SETTLS | CLONE_PARENT_SETTID |
+                               CLONE_CHILD_SETTID | CLONE_CHILD_CLEARTID;
+    uint64_t flags = a[0], stack = a[1], parent_tid = a[2], child_tid = a[3], tls = a[4];
+    bool write_child = (flags & CLONE_CHILD_SETTID) || ((flags & CLONE_CHILD_CLEARTID) && child_tid);
+    if ((flags & supported) != flags || (flags & shared) != shared)
+        return -ENOSYS;
+    if ((flags & CLONE_SETTLS) && tls >= XJ_ADDRESS_LIMIT)
+        return -EPERM;
+    if (stack < 8 || stack >= XJ_ADDRESS_LIMIT || guest_check(guest, stack - 8, 8, PROT_WRITE) ||
+        ((flags & CLONE_PARENT_SETTID) && guest_check(guest, parent_tid, sizeof(uint32_t), PROT_WRITE)) ||
+        (write_child && guest_check(guest, child_tid, sizeof(uint32_t), PROT_WRITE)))
+        return -EFAULT;
+
+    size_t slot = thread_slot(guest);
+    if (slot == XJ_THREAD_LIMIT)
+        return -EAGAIN;
+    struct guest_thread *thread = calloc(1, sizeof(*thread));
+    if (!thread)
+        return -ENOMEM;
+    thread->cpu = NewMachine(guest->cpu->system, guest->cpu);
+    if (!thread->cpu) {
+        free(thread);
+        return -ENOMEM;
+    }
+    uint32_t tid = GUEST_TID_MAX - (int)slot;
+    thread->native = true;
+    thread->cpu->tid = tid;
+    if (flags & CLONE_SETTLS)
+        thread->cpu->fs.base = tls;
+    if (flags & CLONE_CHILD_CLEARTID)
+        thread->cpu->ctid = child_tid;
+    Put64(thread->cpu->ax, 0);
+    Put64(thread->cpu->sp, stack);
+
+    int error = 0;
+    if (flags & CLONE_PARENT_SETTID)
+        error = guest_write(guest, parent_tid, &tid, sizeof(tid));
+    if (!error && (flags & CLONE_CHILD_SETTID))
+        error = guest_write(guest, child_tid, &tid, sizeof(tid));
+    if (error) {
+        release_thread(guest, thread);
+        return error;
+    }
+    guest->threads[slot] = thread;
+    return tid;
+}
+
+static struct timespec remaining_time(struct timespec deadline, struct timespec now)
+{
+    if (deadline.tv_sec < now.tv_sec ||
+        (deadline.tv_sec == now.tv_sec && deadline.tv_nsec <= now.tv_nsec))
+        return (struct timespec){0};
+    struct timespec left = {deadline.tv_sec - now.tv_sec, deadline.tv_nsec - now.tv_nsec};
+    if (left.tv_nsec < 0) {
+        left.tv_sec--;
+        left.tv_nsec += NS_PER_SECOND;
+    }
+    return left;
+}
+
+int thread_sleep(struct guest *guest, clockid_t clock, int flags, struct timespec wait, uint64_t out,
+                 bool pump_gui)
+{
+    struct guest_thread *thread = guest->active_thread;
+    bool schedule = thread ? !guest->call_depth : pump_gui || thread_resources(guest);
+    struct timespec left;
+    int result;
+    if (!schedule || (clock != CLOCK_REALTIME && clock != CLOCK_MONOTONIC && clock != CLOCK_BOOTTIME)) {
+        result = clock_nanosleep(clock, flags, &wait, &left);
+    } else {
+        if (!flags && clock == CLOCK_REALTIME)
+            clock = CLOCK_MONOTONIC;
+        struct timespec now;
+        if (clock_gettime(clock, &now) < 0)
+            return -errno;
+        if (!flags) {
+            wait.tv_nsec += now.tv_nsec;
+            if (__builtin_add_overflow(wait.tv_sec, now.tv_sec, &wait.tv_sec) ||
+                __builtin_add_overflow(wait.tv_sec, wait.tv_nsec / NS_PER_SECOND, &wait.tv_sec))
+                return -EOVERFLOW;
+            wait.tv_nsec %= NS_PER_SECOND;
+        }
+        if (thread) {
+            thread->wake_time = wait;
+            thread->wake_clock = clock;
+            thread->sleeping = true;
+            return 0;
+        }
+
+        do {
+            if (pump_gui)
+                gui_poll(guest);
+            threads_run(guest);
+            if (clock_gettime(clock, &now) < 0)
+                return -errno;
+            left = remaining_time(wait, now);
+            if (!left.tv_sec && !left.tv_nsec)
+                return 0;
+            struct timespec interval = left;
+            long pause = thread_resources(guest) ? THREAD_PAUSE_NS : GUI_PAUSE_NS;
+            if (interval.tv_sec || interval.tv_nsec > pause)
+                interval = (struct timespec){.tv_nsec = pause};
+            result = clock_nanosleep(CLOCK_MONOTONIC, 0, &interval, NULL);
+        } while (!result);
+        if (result == EINTR && clock_gettime(clock, &now) == 0)
+            left = remaining_time(wait, now);
+    }
+    if (result == EINTR && out && !flags) {
+        const int64_t remaining[] = {left.tv_sec, left.tv_nsec};
+        int error = guest_write(guest, out, remaining, sizeof(remaining));
+        if (error)
+            return error;
+    }
+    return -result;
 }
 
 static void run_thread(struct guest *guest, struct guest_thread *thread)
@@ -137,11 +273,12 @@ static void run_thread(struct guest *guest, struct guest_thread *thread)
     guest->call_depth = 0;
     guest->cpu = g_machine = thread->cpu;
     thread->running = true;
+    thread->yielded = false;
     thread->cpu->canhalt = true;
     int reason = sigsetjmp(thread->cpu->onhalt, 1);
     if (!reason) {
         guest_signals_poll(guest);
-        for (unsigned i = 0; i < 4096; i++)
+        for (unsigned i = 0; i < 4096 && !thread->sleeping && !thread->yielded; i++)
             ExecuteInstruction(thread->cpu);
     }
     thread->cpu->canhalt = false;
@@ -155,13 +292,30 @@ static void run_thread(struct guest *guest, struct guest_thread *thread)
         guest_exit(guest, guest->status);
 }
 
-void threads_run(struct guest *guest)
+bool threads_run(struct guest *guest)
 {
+    bool ran = false;
     for (size_t i = 0; i < XJ_THREAD_LIMIT; i++) {
         struct guest_thread *thread = guest->threads[i];
-        if (thread && !thread->running && !thread->finished)
-            run_thread(guest, thread);
+        if (!thread || thread->running || thread->finished)
+            continue;
+        if (thread->sleeping) {
+            struct timespec now;
+            if (clock_gettime(thread->wake_clock, &now) == 0) {
+                struct timespec left = remaining_time(thread->wake_time, now);
+                if (left.tv_sec || left.tv_nsec)
+                    continue;
+            }
+            thread->sleeping = false;
+        }
+        run_thread(guest, thread);
+        ran = true;
+        if (thread->native && thread->finished) {
+            guest->threads[i] = NULL;
+            release_thread(guest, thread);
+        }
     }
+    return ran;
 }
 
 static int join_thread(struct guest *guest, uint64_t handle, uint64_t result)
@@ -184,8 +338,10 @@ static int join_thread(struct guest *guest, uint64_t handle, uint64_t result)
     if (thread->joining)
         return -EBUSY;
     thread->joining = true;
-    while (!thread->finished)
-        threads_run(guest);
+    while (!thread->finished) {
+        if (!threads_run(guest))
+            nanosleep(&(struct timespec){.tv_nsec = THREAD_PAUSE_NS}, NULL);
+    }
     int error = 0;
     if (result && !thread->canceled)
         error = guest_write(guest, result, &thread->result, sizeof(thread->result));
@@ -243,6 +399,8 @@ static _Noreturn void exit_thread(struct guest *guest, int64_t result, bool canc
     struct guest_thread *thread = guest->active_thread;
     if (!canceled)
         thread_destruct(guest);
+    if (guest->cpu->ctid)
+        guest_write(guest, guest->cpu->ctid, &(uint32_t){0}, sizeof(uint32_t));
     thread->canceled = canceled;
     thread->result = result;
     thread->finished = true;
@@ -252,6 +410,19 @@ static _Noreturn void exit_thread(struct guest *guest, int64_t result, bool canc
 int64_t thread_call(struct guest *guest, uint64_t number, const uint64_t args[6])
 {
     switch (number) {
+    case 24:
+        if (guest->active_thread)
+            guest->active_thread->yielded = true;
+        else
+            threads_run(guest);
+        return sched_yield() < 0 ? -errno : 0;
+    case 56:
+        return clone_thread(guest, args);
+    case 186:
+        return guest->active_thread ? guest->cpu->tid : getpid();
+    case 218:
+        guest->cpu->ctid = args[0];
+        return guest->active_thread ? guest->cpu->tid : getpid();
     case XJ_TLS_ADDRESS:
         return rtld_tls_address(guest, args[0]);
     case XJ_TLS_DESTRUCTOR:

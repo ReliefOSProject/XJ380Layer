@@ -4,6 +4,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <time.h>
 #include "files.h"
 
 struct Machine;
@@ -112,7 +113,8 @@ bool audio_active(const struct guest *);
 void audio_close(struct guest *);
 int resolve_name(char *, char *, size_t);
 int64_t thread_call(struct guest *, uint64_t, const uint64_t[6]);
-void threads_run(struct guest *);
+int thread_sleep(struct guest *, clockid_t, int, struct timespec, uint64_t, bool);
+bool threads_run(struct guest *);
 void threads_close(struct guest *);
 void thread_destruct(struct guest *);
 bool thread_resources(const struct guest *);
