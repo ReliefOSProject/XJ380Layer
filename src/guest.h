@@ -14,6 +14,7 @@ struct audio;
 struct file_view;
 struct rtld;
 struct guest_thread;
+struct futex_wait;
 struct tls_destructor;
 struct paste;
 
@@ -65,6 +66,7 @@ struct guest {
     unsigned call_depth;
     struct guest_thread *active_thread;
     struct guest_thread *threads[XJ_THREAD_LIMIT];
+    struct futex_wait *main_futex;
     struct tls_destructor *destructors;
     size_t destructor_count;
     uint64_t thread_serial;
@@ -99,6 +101,7 @@ void guest_signals_fork(struct guest *);
 void guest_signals_discard(struct guest *, struct Machine *);
 void guest_signals_exec(struct guest *, struct Machine *);
 void guest_signals_poll(struct guest *);
+bool guest_signals_interrupting(const struct guest *, const struct Machine *);
 int guest_signal_self(struct guest *, unsigned);
 int64_t guest_signal_call(struct guest *, uint64_t, const uint64_t[6]);
 void task_register(struct guest *, const char *);

@@ -73,8 +73,8 @@ nonzero status in job order.
   ABI. The built-in guest libraries provide XAPI and native runtime symbols.
   Import extra native shared libraries under `/system/lib` when required.
 - File and directory operations, POSIX directory streams, descriptor I/O,
-  process creation and waiting, shared-address-space `clone` threads and TLS,
-  signals, clocks, TCP, UDP and DNS.
+  process creation and waiting, shared-address-space `clone` threads, TLS,
+  in-process futex waits and wakes, signals, clocks, TCP, UDP and DNS.
 - X11 windows, raster and SVG drawing, text and controls, native file dialogs,
   XIM, clipboard, animations, notifications, display size queries, and ALSA PCM
   playback.

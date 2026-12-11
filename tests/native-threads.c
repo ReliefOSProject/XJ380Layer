@@ -1,11 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <errno.h>
+#include <linux/futex.h>
 #include <sched.h>
 #include <stdint.h>
 
 static long call(long number, long first, long second)
 {
     __asm__ volatile("syscall" : "+a"(number) : "D"(first), "S"(second) : "rcx", "r11", "memory");
+    return number;
+}
+
+static long futex(volatile uint32_t *address, int op, uint32_t value, const int64_t *timeout, uint32_t mask)
+{
+    register const int64_t *argument4 __asm__("r10") = timeout;
+    register long argument5 __asm__("r8") = 0;
+    register uint64_t argument6 __asm__("r9") = mask;
+    long number = 202;
+    __asm__ volatile("syscall" : "+a"(number)
+                     : "D"(address), "S"(op), "d"(value), "r"(argument4), "r"(argument5), "r"(argument6)
+                     : "rcx", "r11", "memory");
     return number;
 }
 
@@ -30,7 +43,7 @@ __asm__(
 
 static _Alignas(16) char stack[16384];
 static const uint64_t tls = UINT64_C(0x123456789abcdef0);
-static volatile uint32_t parent_tid, child_tid, exit_tid, result;
+static volatile uint32_t parent_tid, child_tid, exit_tid, result, gate, waiting;
 static volatile int set_exit_tid;
 
 int thread_entry(void)
@@ -45,9 +58,12 @@ int thread_entry(void)
         if (call(218, (long)&exit_tid, 0) != tid)
             return 2;
     }
+    waiting = 1;
+    if (futex(&gate, FUTEX_WAIT_BITSET | FUTEX_PRIVATE_FLAG, 0, 0, 2) || gate != 1)
+        return 3;
     const int64_t delay[2] = {0, 1000000};
     if (call(35, (long)delay, 0))
-        return 3;
+        return 4;
     result = 1;
     return 0;
 }
@@ -60,26 +76,38 @@ void _start(void)
     int status = 0;
     if (spawn_thread(flags, stack + sizeof(stack), &parent_tid, 0, &tls) != -EFAULT)
         status = 1;
+    const int64_t expired[2] = {0, 0};
+    const int64_t timeout[2] = {1, 0};
+    if (futex(&gate, FUTEX_WAIT, 1, 0, 0) != -EAGAIN ||
+        futex(&gate, FUTEX_WAIT, 0, expired, 0) != -ETIMEDOUT ||
+        futex(&gate, FUTEX_WAIT_BITSET | FUTEX_CLOCK_REALTIME, 0, expired, 2) != -ETIMEDOUT ||
+        futex(&gate, FUTEX_WAIT_BITSET, 0, 0, 0) != -EINVAL ||
+        futex(0, FUTEX_WAKE, 1, 0, 0) != -EFAULT)
+        status = 2;
     const long main_tid = call(186, 0, 0);
     // More launches than the scheduler's thread limit also checks that raw threads are reaped.
     for (unsigned i = 0; i < 72 && !status; i++) {
         child_tid = exit_tid = UINT32_MAX;
-        parent_tid = result = 0;
+        parent_tid = result = gate = waiting = 0;
         set_exit_tid = i % 2;
         long tid = spawn_thread(flags, stack + sizeof(stack), &parent_tid, &child_tid, &tls);
         if (tid <= 0 || tid == main_tid || tid != parent_tid) {
-            status = 2;
+            status = 3;
+            break;
+        }
+        while (!waiting)
+            call(24, 0, 0);
+        gate = 1;
+        if (futex(&gate, FUTEX_WAKE_BITSET | FUTEX_PRIVATE_FLAG, 1, 0, 1) ||
+            futex(&gate, FUTEX_WAKE, 1, 0, 0) ||
+            futex(&gate, FUTEX_WAKE_BITSET | FUTEX_PRIVATE_FLAG, 1, 0, 2) != 1) {
+            status = 4;
             break;
         }
         volatile uint32_t *cleared = set_exit_tid ? &exit_tid : &child_tid;
-        while (*cleared) {
-            if (call(7430, 1, 0)) {
-                status = 3;
-                break;
-            }
-        }
-        if (!result || (set_exit_tid && child_tid != tid))
-            status = 4;
+        if (futex(cleared, FUTEX_WAIT, (uint32_t)tid, timeout, 0) ||
+            *cleared || !result || (set_exit_tid && child_tid != tid))
+            status = 5;
     }
     call(60, status, 0);
     __builtin_unreachable();

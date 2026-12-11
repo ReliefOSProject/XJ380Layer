@@ -91,11 +91,32 @@ void guest_signals_exec(struct guest *guest, struct Machine *next)
     }
 }
 
+static bool default_ignored(int signum)
+{
+    return signum == SIGCHLD || signum == SIGCONT || signum == SIGURG || signum == SIGWINCH;
+}
+
+bool guest_signals_interrupting(const struct guest *guest, const struct Machine *cpu)
+{
+    uint64_t pending = cpu->signals;
+    if (cpu == guest->cpu && !guest->active_thread)
+        pending |= atomic_load_explicit(&incoming, memory_order_relaxed);
+    pending &= ~cpu->sigmask;
+    while (pending) {
+        unsigned signum = __builtin_ctzll(pending);
+        uint64_t handler = guest->signal_actions[signum].handler;
+        if (handler != 1 && (handler || !default_ignored(signum)))
+            return true;
+        pending &= pending - 1;
+    }
+    return false;
+}
+
 static void default_action(struct guest *guest, int signum)
 {
-    switch (signum) {
-    case SIGCHLD: case SIGCONT: case SIGURG: case SIGWINCH:
+    if (default_ignored(signum))
         return;
+    switch (signum) {
     case SIGTSTP: case SIGTTIN: case SIGTTOU:
         kill(getpid(), SIGSTOP);
         return;
