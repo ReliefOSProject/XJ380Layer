@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include <errno.h>
 #include <stdint.h>
 
 static long call(long number, long first, long second, long third, long fourth, long fifth,
@@ -68,8 +69,28 @@ static int test_paint(void)
     return 0;
 }
 
+static int test_fullscreen(void)
+{
+    struct {
+        uint32_t width, height;
+        uint64_t title;
+        uint8_t flags;
+    } description = {0, 0, (uintptr_t)"Fullscreen test", 0};
+    long window;
+    if (call(7392, (long)&window, (long)&description, 0, 0, 0, 0) != -EINVAL || window)
+        return 9;
+    description.flags = 2;
+    if (call(7392, (long)&window, (long)&description, 0, 0, 0, 0) || !window)
+        return 10;
+    uint64_t width, height;
+    if (call(7426, window, (long)&width, (long)&height, 0, 0, 0) || !width || !height)
+        return 11;
+    return 0;
+}
+
 void _start(void)
 {
-    call(60, test_paint(), 0, 0, 0, 0, 0);
+    int result = test_paint();
+    call(60, result ? result : test_fullscreen(), 0, 0, 0, 0, 0);
     __builtin_unreachable();
 }

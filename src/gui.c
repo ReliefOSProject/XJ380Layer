@@ -49,6 +49,7 @@ enum {
 };
 
 enum { TEXT_READ_ONLY = 1, TEXT_PASSWORD = 2 };
+enum { WINDOW_TYPE_MASK = 0x0f, WINDOW_FULLSCREEN = 2 };
 
 #define PAINT_TAG UINT64_C(0x7ffe000000000000)
 
@@ -574,7 +575,9 @@ static int open_window(struct guest *guest, uint64_t out, uint64_t request)
         error = guest_write(guest, out, &(uint64_t){0}, 8);
     if (error)
         return error;
-    if (!args.width || args.width > MAX_WIDTH || !args.height || args.height > MAX_HEIGHT)
+    bool fullscreen = (args.flags & WINDOW_TYPE_MASK) == WINDOW_FULLSCREEN;
+    if (!fullscreen &&
+        (!args.width || args.width > MAX_WIDTH || !args.height || args.height > MAX_HEIGHT))
         return -EINVAL;
     char title[XJ_PATH];
     error = guest_string(guest, args.title, title, sizeof(title));
@@ -582,6 +585,16 @@ static int open_window(struct guest *guest, uint64_t out, uint64_t request)
         return error;
 
     struct gui *gui = guest->gui;
+    Display *display = gui->display;
+    int screen = DefaultScreen(display);
+    int position = 32;
+    if (fullscreen) {
+        args.width = DisplayWidth(display, screen);
+        args.height = DisplayHeight(display, screen);
+        if (!args.width || args.width > MAX_WIDTH || !args.height || args.height > MAX_HEIGHT)
+            return -EINVAL;
+        position = 0;
+    }
     size_t index = 0;
     while (index < WINDOW_LIMIT && gui->windows[index])
         index++;
@@ -591,13 +604,11 @@ static int open_window(struct guest *guest, uint64_t out, uint64_t request)
     if (!window)
         return -ENOMEM;
 
-    Display *display = gui->display;
-    int screen = DefaultScreen(display);
     window->width = args.width;
     window->height = args.height;
     window->handle = ++gui->serial;
     window->flags = args.flags;
-    window->object = XCreateSimpleWindow(display, RootWindow(display, screen), 32, 32,
+    window->object = XCreateSimpleWindow(display, RootWindow(display, screen), position, position,
         args.width, args.height, 0, 0, WhitePixel(display, screen));
     window->pixels = cairo_image_surface_create(CAIRO_FORMAT_RGB24, args.width, args.height);
     window->output = cairo_xlib_surface_create(display, window->object,
@@ -619,7 +630,12 @@ static int open_window(struct guest *guest, uint64_t out, uint64_t request)
     XChangeProperty(display, window->object, wm_pid, XA_CARDINAL, 32,
                     PropModeReplace, (unsigned char *)&pid, 1);
     XSizeHints size_hint = {.flags = PMaxSize, .max_width = MAX_WIDTH, .max_height = MAX_HEIGHT};
-    if (!(args.flags & 0x80)) {
+    if (fullscreen) {
+        Atom state = XInternAtom(display, "_NET_WM_STATE", False);
+        Atom state_fullscreen = XInternAtom(display, "_NET_WM_STATE_FULLSCREEN", False);
+        XChangeProperty(display, window->object, state, XA_ATOM, 32, PropModeReplace,
+                        (unsigned char *)&state_fullscreen, 1);
+    } else if (!(args.flags & 0x80)) {
         size_hint.flags |= PMinSize;
         size_hint.min_width = size_hint.max_width = args.width;
         size_hint.min_height = size_hint.max_height = args.height;
