@@ -12,7 +12,7 @@ blink_archive := $(blink)/o//blink/blink.a
 HOSTCC ?= cc
 PKG_CONFIG ?= pkg-config
 FLTK_CONFIG ?= fltk-config
-gui_packages := x11 cairo pangocairo gdk-pixbuf-2.0 gio-2.0 json-c librsvg-2.0 libpng
+gui_packages := x11 cairo pangocairo pangoft2 gdk-pixbuf-2.0 gio-2.0 json-c librsvg-2.0 libpng fontconfig
 host_packages := $(gui_packages) alsa
 
 PREFIX ?= /usr

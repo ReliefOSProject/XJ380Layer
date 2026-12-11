@@ -229,6 +229,7 @@ static int run_cpu(struct guest *guest)
         }
         case 2:
             gui_close(guest, 0);
+            guest_fonts_exec(guest);
             audio_close(guest);
             clipboard_close(guest, false);
             terminal_reset(guest);
@@ -309,6 +310,7 @@ int guest_execute(const void *image, size_t size, char *const argv[], char *cons
     }
 out:
     gui_close(guest, 0);
+    guest_fonts_close(guest);
     audio_close(guest);
     clipboard_close(guest, false);
     terminal_reset(guest);

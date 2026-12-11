@@ -157,12 +157,23 @@ static void color(cairo_t *cr, uint32_t rgba, bool alpha)
                          (rgba & 255) / 255., alpha ? (rgba >> 24) / 255. : 1.);
 }
 
-static PangoLayout *text_layout(cairo_t *cr, const char *text, int pixels, int font)
+static PangoLayout *text_layout(cairo_t *cr, const char *text, int pixels, int font,
+                                PangoFontMap *font_map, const char *family)
 {
-    PangoLayout *layout = pango_cairo_create_layout(cr);
-    PangoFontDescription *desc = pango_font_description_from_string(
-        font == TEXT_MONO ? "monospace" : font == TEXT_BOLD ? "sans-serif bold" :
-        font == TEXT_LIGHT ? "sans-serif light" : "sans-serif");
+    PangoLayout *layout;
+    if (font_map) {
+        PangoContext *context = pango_font_map_create_context(font_map);
+        pango_cairo_update_context(cr, context);
+        layout = pango_layout_new(context);
+        g_object_unref(context);
+    } else {
+        layout = pango_cairo_create_layout(cr);
+    }
+    PangoFontDescription *desc = pango_font_description_new();
+    pango_font_description_set_family(desc, family ? family :
+        font == TEXT_MONO ? "monospace" : "sans-serif");
+    if (!family && (font == TEXT_BOLD || font == TEXT_LIGHT))
+        pango_font_description_set_weight(desc, font == TEXT_BOLD ? PANGO_WEIGHT_BOLD : PANGO_WEIGHT_LIGHT);
     if (pixels < 6)
         pixels = 6;
     if (pixels > 512)
@@ -178,7 +189,7 @@ static PangoLayout *text_layout(cairo_t *cr, const char *text, int pixels, int f
 
 static int draw_text(cairo_t *cr, const char *text, int x, int y, int size, uint32_t rgb)
 {
-    PangoLayout *layout = text_layout(cr, text, size, 0);
+    PangoLayout *layout = text_layout(cr, text, size, 0, NULL, NULL);
     int width;
     pango_layout_get_pixel_size(layout, &width, NULL);
     cairo_move_to(cr, x, y);
@@ -223,7 +234,7 @@ static void draw_control(cairo_t *cr, const struct control *control, bool focus)
         cairo_rectangle(cr, x + 4, y + 1, width - 8, height - 2);
         cairo_clip(cr);
         int left = x + 6, top = y + (height > 16 ? (height - 16) / 2 : 0);
-        PangoLayout *layout = text_layout(cr, label, 13, 0);
+        PangoLayout *layout = text_layout(cr, label, 13, 0, NULL, NULL);
         if (control->type == 3 && focus) {
             PangoRectangle start, end;
             pango_layout_get_cursor_pos(layout, anchor, &start, NULL);
@@ -1316,7 +1327,7 @@ static cairo_surface_t *image_surface(GdkPixbuf *picture);
 static void notice_text(cairo_t *cr, const char *text, int x, int y, int width,
                         int size, int lines, bool bold)
 {
-    PangoLayout *layout = text_layout(cr, text, size, bold ? 3 : 0);
+    PangoLayout *layout = text_layout(cr, text, size, bold ? 3 : 0, NULL, NULL);
     pango_layout_set_width(layout, width * PANGO_SCALE);
     pango_layout_set_height(layout, -lines);
     pango_layout_set_wrap(layout, PANGO_WRAP_WORD_CHAR);
@@ -1621,9 +1632,44 @@ static int layout_text(struct guest *guest, uint64_t address)
     int error = guest_read(guest, &request, address, sizeof(request));
     if (error)
         return error;
-    if (request.version < 1 || request.version > 2 || request.size < sizeof(request) ||
-        request.operation > TEXT_CARET || !request.style.pixels || request.style.pixels > 512)
+    uint64_t font_handle = 0;
+    if (request.version == TEXT_LAYOUT_VERSION_FONT) {
+        if (address > UINT64_MAX - sizeof(request) || request.size < sizeof(struct text_request_font))
+            return -EINVAL;
+        error = guest_read(guest, &font_handle, address + sizeof(request), sizeof(font_handle));
+        if (error)
+            return error;
+    }
+    if ((request.version != TEXT_LAYOUT_VERSION && request.version != TEXT_LAYOUT_VERSION_FONT) ||
+        request.size < sizeof(request) || request.operation > TEXT_UNLOAD_FONT)
         return -EINVAL;
+
+    if (request.operation == TEXT_LOAD_FONT || request.operation == TEXT_UNLOAD_FONT) {
+        struct text_style empty_style = {0};
+        struct text_rect empty_clip = {0};
+        if (request.version != TEXT_LAYOUT_VERSION_FONT || font_handle || request.flags || request.handle ||
+            request.x || request.y || memcmp(&request.style, &empty_style, sizeof(empty_style)) ||
+            memcmp(&request.clip, &empty_clip, sizeof(empty_clip)) || request.rgb || request.offset ||
+            !request.result || (request.operation == TEXT_UNLOAD_FONT && request.text))
+            return -EINVAL;
+        if (request.operation == TEXT_UNLOAD_FONT)
+            return guest_font_unload(guest, request.result);
+        char name[64];
+        error = guest_string(guest, request.text, name, sizeof(name));
+        return error ? error : guest_font_load(guest, name, request.result);
+    }
+    if (!request.style.pixels || request.style.pixels > 512 || request.style.font > TEXT_SPECIFY)
+        return -EINVAL;
+    if ((request.style.font == TEXT_SPECIFY) != (font_handle != 0))
+        return request.style.font == TEXT_SPECIFY ? -EBADF : -EINVAL;
+
+    PangoFontMap *font_map = NULL;
+    const char *font_family = NULL;
+    if (font_handle) {
+        font_family = guest_font_family(guest, font_handle, &font_map);
+        if (!font_family)
+            return -EBADF;
+    }
 
     char text[8192] = "";
     if (request.operation != TEXT_FONT_METRICS) {
@@ -1645,7 +1691,8 @@ static int layout_text(struct guest *guest, uint64_t address)
     if (!window)
         cairo_surface_destroy(surface);
 
-    PangoLayout *layout = text_layout(cr, text, request.style.pixels, request.style.font);
+    PangoLayout *layout = text_layout(cr, text, request.style.pixels, request.style.font,
+                                      font_map, font_family);
     PangoRectangle ink, logical;
     pango_layout_get_pixel_extents(layout, &ink, &logical);
     int baseline = PANGO_PIXELS(pango_layout_get_baseline(layout));

@@ -53,6 +53,11 @@ or `LANG` in that order. The default is Simplified Chinese. Add `--offline` to
 disable guest network access, or `--host-clipboard` to opt into X11 clipboard
 text sharing.
 
+XAPI TTF font calls read the requested named font from
+`/system/resources/font` in the guest volume. Create that directory in the
+guest, then import the font file under its XJ380 name, for example
+`XJ380L.ttf`.
+
 ## Run a batch
 
 Pass a JSON array of up to 64 jobs to `xj380 --batch jobs.json`. Each job
@@ -81,11 +86,15 @@ nonzero status in job order.
   and caret positioning, controls, native file dialogs,
   XIM, clipboard, animations, notifications, display size queries, and ALSA PCM
   playback.
+- XAPI TTF font handles load `XJ380F.ttf`, `XJ380C.ttf`, `XJ380L.ttf`, and
+  `XJ380B.ttf` from `/system/resources/font` in the persistent guest volume.
+  Font metrics, drawing, caret queries, and unload use the host's Pango and
+  Fontconfig libraries.
 - The application set and individual XAPI families have different coverage.
   XJ380 account elevation, protected screen capture, system administration,
   and global XJ380 IME engines remain outside the current implementation.
   XAPI features that rely on additional guest resources require those files
-  in the volume. Dynamic loading of guest font files is pending.
+  in the volume.
 
 Set `XJ380_TRACE=1` to log guest syscall numbers and return values. For a
 compatibility report, include the application revision, how it was launched,
@@ -96,7 +105,7 @@ and the failing operation or syscall.
 Use a Linux x86-64 host with C and C++17 compilers, GNU Make, pkg-config,
 curl, tar, and coreutils. Install development headers for FLTK, SQLite, X11,
 Cairo, Pango, GdkPixbuf, GLib/GIO, json-c, librsvg (2.52 or newer), libpng,
-and ALSA.
+Fontconfig, and ALSA.
 The build uses the Linux 6.12 directory Kbuild rules and fixdep. The
 `check-gui` target also needs Xvfb, xauth, and xsel.
 

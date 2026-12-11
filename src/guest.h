@@ -17,6 +17,7 @@ struct guest_thread;
 struct futex_wait;
 struct tls_destructor;
 struct paste;
+struct guest_fonts;
 
 enum {
     XJ_PAGE = 4096,
@@ -55,6 +56,7 @@ struct guest {
     size_t terminal_input_size;
     char terminal_input[XJ_TERMINAL_BYTES];
     struct volume volume;
+    struct guest_fonts *fonts;
     struct gui *gui;
     struct audio *audio;
     struct rtld *rtld;

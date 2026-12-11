@@ -18,12 +18,18 @@ xj380=$output/src/xj380
 printf '%s\n' 'Partial paints, native PNGs, and fullscreen windows passed'
 
 src=$(dirname "$0")
+"$compiler" -nostdlib -static -no-pie -fno-stack-protector -Wl,-Ttext=0x200000 \
+    -o "$output/tests/font-setup.elf" "$src/font-setup.c"
+"$xj380" "$output/tests/font-setup.elf"
+font=$(fc-match -f '%{file}' sans-serif)
+test -r "$font"
+"$xj380" --import "$font" /system/resources/font/XJ380L.ttf
 "$compiler" -nostdlib -fPIC -pie -ffreestanding -fno-stack-protector \
     -Wl,--dynamic-linker,/system/lib/ld-xj380-x86_64.so.1,-z,now \
     -o "$output/tests/dynamic-text.elf" "$src/dynamic-text.c" "$src/../src/native_abi.S" \
     -L"$output/src" -l:libxapi.so.1
 "$xj380" "$output/tests/dynamic-text.elf"
-printf '%s\n' 'Dynamic XAPI font metrics, UTF-8 caret positioning and clipped drawing passed'
+printf '%s\n' 'Dynamic XAPI font loading, metrics, drawing, UTF-8 caret positioning and unload passed'
 
 probe=$output/tests/clipboard.elf
 "$xj380" "$probe"
