@@ -94,6 +94,36 @@ static int object_read(struct guest *guest, const struct module *m, uint64_t rel
     return guest_read(guest, data, m->elf.base + relative, bytes);
 }
 
+static bool relocation_table_valid(const struct module *m, uint64_t offset, uint64_t size)
+{
+    return offset && size % sizeof(Elf64_Rela) == 0 &&
+        size / sizeof(Elf64_Rela) <= TABLE_ENTRIES && object_range(m, offset, size);
+}
+
+static int include_relocation_symbols(struct guest *guest, struct module *m,
+                                      uint64_t offset, uint64_t size)
+{
+    if (!size)
+        return 0;
+    if (!relocation_table_valid(m, offset, size))
+        return -ENOEXEC;
+    for (uint64_t i = 0; i < size; i += sizeof(Elf64_Rela)) {
+        Elf64_Rela rela;
+        int error = object_read(guest, m, offset + i, &rela, sizeof(rela));
+        if (error)
+            return error;
+        unsigned type = ELF64_R_TYPE(rela.r_info);
+        if (type == R_X86_64_NONE || type == R_X86_64_RELATIVE)
+            continue;
+        size_t symbol = ELF64_R_SYM(rela.r_info);
+        if (symbol >= SYMBOLS)
+            return -ENOEXEC;
+        if (symbol >= m->symbols)
+            m->symbols = symbol + 1;
+    }
+    return 0;
+}
+
 static int symbol_count(struct guest *guest, struct module *m, uint64_t gnu_hash)
 {
     if (m->tag[DT_HASH]) {
@@ -130,13 +160,22 @@ static int symbol_count(struct guest *guest, struct module *m, uint64_t gnu_hash
             }
             if (m->symbols <= highest)
                 return -ENOEXEC;
+        } else {
+            // A GNU hash with empty buckets can omit undefined dynamic symbols.
+            int error = include_relocation_symbols(guest, m, m->tag[DT_RELA], m->tag[DT_RELASZ]);
+            if (!error)
+                error = include_relocation_symbols(guest, m, m->tag[DT_JMPREL], m->tag[DT_PLTRELSZ]);
+            if (error)
+                return error;
         }
     } else {
         return -ENOEXEC;
     }
 
-    if (!m->symbols || m->symbols > SYMBOLS ||
-        !object_range(m, m->tag[DT_SYMTAB], m->symbols * sizeof(Elf64_Sym)))
+    uint64_t start = m->tag[DT_SYMTAB], bytes = m->symbols * sizeof(Elf64_Sym);
+    uint64_t strings = m->tag[DT_STRTAB];
+    if (!start || !m->symbols || m->symbols > SYMBOLS || !object_range(m, start, bytes) ||
+        (start < strings + m->tag[DT_STRSZ] && strings < start + bytes))
         return -ENOEXEC;
     return 0;
 }
@@ -436,8 +475,7 @@ static int relocate(struct guest *guest, const struct module *m, uint64_t offset
 {
     if (!size)
         return 0;
-    if (size % sizeof(Elf64_Rela) || size / sizeof(Elf64_Rela) > TABLE_ENTRIES ||
-        !object_range(m, offset, size))
+    if (!relocation_table_valid(m, offset, size))
         return -ENOEXEC;
     for (uint64_t i = 0; i < size; i += sizeof(Elf64_Rela)) {
         Elf64_Rela rela;

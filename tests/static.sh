@@ -45,12 +45,15 @@ printf '%s\n' 'Concurrent append and restart persistence passed'
 "$output/src/xj380" "$output/tests/file-times.elf" read
 printf '%s\n' 'File timestamps persisted across launches with nanosecond precision'
 
-"$compiler" -D_GNU_SOURCE -nostdlib -fPIE -pie -ffreestanding -fno-stack-protector \
-    -Wl,--dynamic-linker,/system/lib/ld-xj380-x86_64.so.1,--hash-style=both,-z,now \
-    -o "$output/tests/dynamic-files.elf" "$src/dynamic-files.c" "$src/../src/native_abi.S" \
-    -L"$output/src" -l:libxapi.so.1
-"$output/src/xj380" "$output/tests/dynamic-files.elf"
-printf '%s\n' 'Dynamically linked file and directory operations passed'
+for hash_style in both gnu; do
+    fixture=$output/tests/dynamic-files-$hash_style.elf
+    "$compiler" -D_GNU_SOURCE -nostdlib -fPIE -pie -ffreestanding -fno-stack-protector \
+        "-Wl,--dynamic-linker,/system/lib/ld-xj380-x86_64.so.1,--hash-style=$hash_style,-z,now" \
+        -o "$fixture" "$src/dynamic-files.c" "$src/../src/native_abi.S" \
+        -L"$output/src" -l:libxapi.so.1
+    "$output/src/xj380" "$fixture"
+done
+printf '%s\n' 'Dynamically linked file and directory operations passed with both hash styles'
 
 "$compiler" -nostdlib -static -no-pie -fno-stack-protector -Wl,-Ttext=0x200000 \
     -o "$output/tests/process.elf" "$src/process.c"
