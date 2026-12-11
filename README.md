@@ -72,8 +72,9 @@ nonzero status in job order.
 - Native static ELF, PIE and dynamically linked ELF for the XJ380 interpreter
   ABI. The built-in guest libraries provide XAPI and native runtime symbols.
   Import extra native shared libraries under `/system/lib` when required.
-- File and directory operations, descriptor I/O, process creation and waiting,
-  guest threads and TLS, signals, clocks, TCP, UDP and DNS.
+- File and directory operations, POSIX directory streams, descriptor I/O,
+  process creation and waiting, guest threads and TLS, signals, clocks, TCP,
+  UDP and DNS.
 - X11 windows, raster and SVG drawing, text and controls, native file dialogs,
   XIM, clipboard, animations, notifications, display size queries, and ALSA PCM
   playback.

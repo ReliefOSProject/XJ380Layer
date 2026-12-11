@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -555,6 +556,65 @@ int chdir(const char *path)
 int fchdir(int fd)
 {
     return checked(enter_syscall(81, fd, 0, 0, 0, 0, 0));
+}
+
+struct __dirstream {
+    int fd, position, length;
+    unsigned char data[4096];
+    struct dirent entry;
+};
+
+int getdents(int fd, struct dirent *entries, size_t size)
+{
+    return checked(enter_syscall(78, fd, (uintptr_t)entries, size, 0, 0, 0));
+}
+
+DIR *opendir(const char *path)
+{
+    DIR *dir = calloc(1, sizeof(*dir));
+    if (!dir)
+        return NULL;
+    int fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) {
+        free(dir);
+        return NULL;
+    }
+    dir->fd = fd;
+    return dir;
+}
+
+struct dirent *readdir(DIR *dir)
+{
+    if (dir->position >= dir->length) {
+        int length = checked(enter_syscall(78, dir->fd, (uintptr_t)dir->data, sizeof(dir->data), 0, 0, 0));
+        if (length <= 0)
+            return NULL;
+        dir->position = 0;
+        dir->length = length;
+    }
+
+    const size_t header = offsetof(struct dirent, d_name);
+    size_t available = dir->length - dir->position;
+    const unsigned char *record = dir->data + dir->position;
+    uint16_t length = 0;
+    if (available >= header)
+        memcpy(&length, record + offsetof(struct dirent, d_reclen), sizeof(length));
+    if (length <= header || length > available || length > sizeof(dir->entry) ||
+        !memchr(record + header, '\0', length - header)) {
+        errno = EIO;
+        return NULL;
+    }
+    memset(&dir->entry, 0, sizeof(dir->entry));
+    memcpy(&dir->entry, record, length);
+    dir->position += length;
+    return &dir->entry;
+}
+
+int closedir(DIR *dir)
+{
+    int result = close(dir->fd);
+    free(dir);
+    return result;
 }
 
 char *getcwd(char *buffer, size_t size)

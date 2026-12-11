@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdint.h>
@@ -9,6 +10,24 @@
 #include <unistd.h>
 
 extern int64_t xapi_RequestSpecialPermission(uint64_t permission);
+
+static int check_directory(void)
+{
+    DIR *dir = opendir(".");
+    if (!dir)
+        return 1;
+    const char *names[] = {".", "..", "sample"};
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        const struct dirent *entry = readdir(dir);
+        if (!entry || strcmp(entry->d_name, names[i]) ||
+            entry->d_type != (i == 2 ? DT_REG : DT_DIR) || entry->d_off != (long)(i + 1))
+            return 2;
+    }
+    errno = 0;
+    if (readdir(dir) || errno || closedir(dir))
+        return 3;
+    return opendir("sample") || errno != ENOTDIR ? 4 : 0;
+}
 
 static int test_files(void)
 {
@@ -27,6 +46,8 @@ static int test_files(void)
     int file = openat(subdirectory, "sample", O_CREAT | O_EXCL | O_RDWR, 0640);
     if (file < 0)
         return 5;
+    if (check_directory())
+        return 16;
     int copy = dup(file);
     char first[] = "ab", second[] = "cd";
     struct iovec vectors[] = {{first, 2}, {second, 2}};

@@ -7,6 +7,7 @@
 #include <limits.h>
 #include <poll.h>
 #include <pthread.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -740,7 +741,6 @@ struct directory_buffer {
     unsigned char *data;
     size_t length, capacity;
     int64_t at, consumed;
-    bool modern;
 };
 
 static int add_dirent(void *context, const char *name, const struct node *node)
@@ -751,8 +751,8 @@ static int add_dirent(void *context, const char *name, const struct node *node)
         return 0;
     }
     size_t name_size = strlen(name) + 1;
-    size_t header = buffer->modern ? 19 : 18;
-    uint16_t bytes = (uint16_t)((19 + name_size + 7) & ~(size_t)7);
+    const size_t header = offsetof(struct dirent, d_name);
+    uint16_t bytes = (uint16_t)((header + name_size + 7) & ~(size_t)7);
     if (bytes > buffer->capacity - buffer->length)
         return 1;
     unsigned char *out = buffer->data + buffer->length;
@@ -761,13 +761,13 @@ static int add_dirent(void *context, const char *name, const struct node *node)
     memcpy(out, &node->id, 8);
     memcpy(out + 8, &next, 8);
     memcpy(out + 16, &bytes, 2);
-    out[buffer->modern ? 18 : bytes - 1] = S_ISDIR(node->mode) ? DT_DIR : DT_REG;
+    out[offsetof(struct dirent, d_type)] = S_ISDIR(node->mode) ? DT_DIR : DT_REG;
     memcpy(out + header, name, name_size);
     buffer->length += bytes;
     return 0;
 }
 
-static int64_t dirents(struct guest *guest, int fd, uint64_t dest, uint64_t size, bool modern)
+static int64_t dirents(struct guest *guest, int fd, uint64_t dest, uint64_t size)
 {
     struct file *file = get_file(guest, fd);
     if (!file || !file->inode)
@@ -780,7 +780,7 @@ static int64_t dirents(struct guest *guest, int fd, uint64_t dest, uint64_t size
     if ((error = volume_fdpath(&guest->volume, file->inode, path)))
         return error;
 
-    struct directory_buffer buffer = {.capacity = size < 65536 ? size : 65536, .modern = modern};
+    struct directory_buffer buffer = {.capacity = size < 65536 ? size : 65536};
     buffer.data = malloc(buffer.capacity ? buffer.capacity : 1);
     if (!buffer.data)
         return -ENOMEM;
@@ -943,7 +943,7 @@ int64_t file_call(struct guest *guest, uint64_t number, const uint64_t a[6])
         return file && file->inode ? volume_resize(&guest->volume, file->inode, (int64_t)a[1]) : -EBADF;
     case 78:
     case 217:
-        return dirents(guest, fd, a[1], a[2], number == 217);
+        return dirents(guest, fd, a[1], a[2]);
     case 79:
         if (strlen(guest->cwd) >= a[1])
             return -ERANGE;
