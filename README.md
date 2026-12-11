@@ -32,7 +32,8 @@ Each host user has a SQLite-backed virtual filesystem at
 `${XDG_DATA_HOME:-$HOME/.local/share}/xj380layer/volume.sqlite3`. Programs
 running under the same user and data directory share the volume. Guest paths
 resolve inside it. Package removal leaves the volume in the user's data
-directory.
+directory. The native photo album uses `/users/guest/picture`. Its read, write
+and delete permission requests apply to that volume's guest account.
 
 ```sh
 xj380 --import ./application.elf /user/application.elf
@@ -74,7 +75,8 @@ nonzero status in job order.
 - File and directory operations, descriptor I/O, process creation and waiting,
   guest threads and TLS, signals, clocks, TCP, UDP and DNS.
 - X11 windows, raster and SVG drawing, text and controls, native file dialogs,
-  XIM, clipboard, animations, notifications, and ALSA PCM playback.
+  XIM, clipboard, animations, notifications, display size queries, and ALSA PCM
+  playback.
 - The application set and individual XAPI families have different coverage.
   XJ380 account elevation, protected screen capture, system administration,
   and global XJ380 IME engines remain outside the current implementation.

@@ -112,6 +112,7 @@ export_call xapi_DeleteScrollBar,        7469, 2
 export_call xapi_SetScrollBarPosition,   7470, 3
 export_call xapi_SearchFile_freem,       7471, 2
 export_call xapi_GetSystemStats,         7472, 1
+export_call xapi_CaptureScreen,          7473, 4
 export_call xapi_ImeSetContext,          7484, 1
 export_call xapi_AnimationStart,         7487, 2
 export_call xapi_AnimationControl,       7488, 2
@@ -122,6 +123,7 @@ export_call xapi_GetCurrentPermissions,  7497, 1
 export_call xapi_SpawnInherited,         7499, 2
 export_call xapi_QueryFileAccess,        7500, 2
 export_call xapi_RequestFileAccess,      7501, 2
+export_call xapi_RequestSpecialPermission, 7502, 1
 export_call xapi_WindowControl,          7510, 3
 export_call xapi_RunEnv,                 7520, 3
 export_call xapi_GetEnvironment,         7521, 3

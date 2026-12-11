@@ -85,6 +85,14 @@ static int test_fullscreen(void)
     uint64_t width, height;
     if (call(7426, window, (long)&width, (long)&height, 0, 0, 0) || !width || !height)
         return 11;
+    uint32_t screen_width, screen_height;
+    if (call(7473, 0, 0, (long)&screen_width, (long)&screen_height, 0, 0) ||
+        screen_width != width || screen_height != height)
+        return 12;
+    uint32_t pixel = 0x12345678;
+    if (call(7473, (long)&pixel, 1, (long)&screen_width, (long)&screen_height, 0, 0) != -ENODEV ||
+        pixel != 0x12345678 || call(7473, 0, 0, (long)&screen_width, 0, 0, 0) != -EFAULT)
+        return 13;
     return 0;
 }
 

@@ -143,11 +143,11 @@ static int seed_bundle(struct volume *volume)
     return transaction_end(volume, error);
 }
 
-static int migrate_file_times(struct volume *volume)
+static int migrate_volume(struct volume *volume)
 {
     int revision = 0;
     int error = volume_revision(volume, &revision);
-    if (error || revision >= 3)
+    if (error || revision >= 4)
         return error;
     error = exec_sql(volume, "BEGIN IMMEDIATE");
     if (error)
@@ -159,8 +159,13 @@ static int migrate_file_times(struct volume *volume)
             "ALTER TABLE nodes ADD COLUMN atime_ns INTEGER NOT NULL DEFAULT 0;"
             "ALTER TABLE nodes ADD COLUMN mtime_ns INTEGER NOT NULL DEFAULT 0;"
             "ALTER TABLE nodes ADD COLUMN ctime INTEGER;"
-            "ALTER TABLE nodes ADD COLUMN ctime_ns INTEGER NOT NULL DEFAULT 0;"
-            "PRAGMA user_version=3;");
+            "ALTER TABLE nodes ADD COLUMN ctime_ns INTEGER NOT NULL DEFAULT 0;");
+    if (!error && revision < 4)
+        error = exec_sql(volume,
+            "INSERT OR IGNORE INTO nodes(path,mode) "
+            "SELECT '/users/guest/picture',16832 FROM nodes "
+            "WHERE path='/users/guest' AND (mode & 61440)=16384;"
+            "PRAGMA user_version=4;");
     return transaction_end(volume, error);
 }
 
@@ -289,7 +294,7 @@ int volume_open(struct volume *volume)
     if (!error)
         error = seed_bundle(volume);
     if (!error)
-        error = migrate_file_times(volume);
+        error = migrate_volume(volume);
     if (error)
         volume_close(volume);
     return error;

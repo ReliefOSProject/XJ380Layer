@@ -2344,6 +2344,24 @@ int64_t gui_call(struct guest *guest, uint64_t number, const uint64_t a[6])
         return file_dialog(guest, a);
     case 7463:
         return image_to_buffer(guest, a);
+    case 7473: {
+        if (guest_check(guest, a[2], sizeof(uint32_t), PROT_WRITE) ||
+            guest_check(guest, a[3], sizeof(uint32_t), PROT_WRITE))
+            return -EFAULT;
+        int error = connect_display(guest);
+        if (error)
+            return error;
+        Display *display = guest->gui->display;
+        int screen = DefaultScreen(display);
+        const uint32_t width = DisplayWidth(display, screen);
+        const uint32_t height = DisplayHeight(display, screen);
+        error = guest_write(guest, a[2], &width, sizeof(width));
+        if (!error)
+            error = guest_write(guest, a[3], &height, sizeof(height));
+        if (error)
+            return error;
+        return a[0] ? -ENODEV : 0;
+    }
     case 7484:
         return ime_context(guest, a[0]);
     case 7487: case 7488: case 7489: case 7490:

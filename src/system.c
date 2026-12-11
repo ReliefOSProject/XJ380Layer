@@ -250,6 +250,9 @@ int64_t system_call(struct guest *guest, uint64_t number, const uint64_t a[6])
         char path[XJ_PATH];
         return guest_path(guest, -100, a[0], path);
     }
+    case 7502:
+        // Album read, write and delete belong to the volume's sole guest account.
+        return a[0] >= 1 && a[0] <= 3 ? 0 : -EINVAL;
     case 7521:
         return environment_call(guest, a);
     case UINT64_C(128956723895689214):

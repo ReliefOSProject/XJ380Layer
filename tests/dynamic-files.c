@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <errno.h>
 #include <fcntl.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
 #include <unistd.h>
+
+extern int64_t xapi_RequestSpecialPermission(uint64_t permission);
 
 static int test_files(void)
 {
@@ -56,6 +59,11 @@ static int test_files(void)
         chdir("/user") || rmdir("shared-runtime") || close(subdirectory) ||
         unlink("moved") || close(directory))
         return 14;
+    if (xapi_RequestSpecialPermission(0) != -EINVAL ||
+        xapi_RequestSpecialPermission(1) || xapi_RequestSpecialPermission(2) ||
+        xapi_RequestSpecialPermission(3) || xapi_RequestSpecialPermission(4) != -EINVAL ||
+        stat("/users/guest/picture", &info) || !S_ISDIR(info.st_mode))
+        return 15;
     return 0;
 }
 
