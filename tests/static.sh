@@ -60,6 +60,16 @@ for hash_style in both gnu; do
 done
 printf '%s\n' 'Dynamically linked file and directory operations passed with both hash styles'
 
+"$compiler" -nostdlib -fPIC -pie -ffreestanding -fno-stack-protector \
+    -Wl,--dynamic-linker,/system/lib/ld-xj380-x86_64.so.1,-z,now \
+    -o "$output/tests/dynamic-stdio.elf" "$src/dynamic-stdio.c" "$src/../src/native_abi.S" \
+    -L"$output/src" -l:libxapi.so.1
+text=$(printf 'input\n' | "$output/src/xj380" "$output/tests/dynamic-stdio.elf" \
+    2>"$xdg/stdio-stderr")
+test "$text" = 'stdio 42'
+test "$(cat "$xdg/stdio-stderr")" = 'stderr'
+printf '%s\n' 'Dynamic XAPI standard streams, formatted output, seeking and append passed'
+
 "$compiler" -nostdlib -static -no-pie -fno-stack-protector -Wl,-Ttext=0x200000 \
     -o "$output/tests/process.elf" "$src/process.c"
 "$output/src/xj380" --import "$output/tests/process.elf" /user/process.elf

@@ -259,7 +259,7 @@ int sprintf(char *dest, const char *format, ...)
     return result;
 }
 
-int vprintf(const char *format, va_list args)
+int vdprintf(int fd, const char *format, va_list args)
 {
     int bytes = vsnprintf(NULL, 0, format, args);
     if (bytes < 0)
@@ -269,23 +269,26 @@ int vprintf(const char *format, va_list args)
         return -1;
     int result = vsnprintf(buffer, (size_t)bytes + 1, format, args);
     for (int offset = 0; result >= 0 && offset < bytes;) {
-        ssize_t written = write(STDOUT_FILENO, buffer + offset, bytes - offset);
+        ssize_t written = write(fd, buffer + offset, bytes - offset);
         if (written == -1 && errno == EINTR)
             continue;
-        if (written <= 0)
+        if (written <= 0) {
+            if (!written)
+                errno = EIO;
             result = -1;
-        else
+        } else {
             offset += written;
+        }
     }
     free(buffer);
     return result;
 }
 
-int printf(const char *format, ...)
+int dprintf(int fd, const char *format, ...)
 {
     va_list args;
     va_start(args, format);
-    int result = vprintf(format, args);
+    int result = vdprintf(fd, format, args);
     va_end(args);
     return result;
 }
