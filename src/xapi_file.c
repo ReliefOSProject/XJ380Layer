@@ -9,6 +9,15 @@
 #include <sys/stat.h>
 
 enum { INOUT_MAX = 1024 * 1024 };
+enum { XAPI_MOUNT_INFO = 7505, XAPI_MOUNT_LIST = 7509, MOUNT_LIMIT = 256 };
+
+struct mount_info {
+    uint64_t total, free, available;
+    uint32_t flags, reserved;
+    char name[256], filesystem[32];
+};
+
+_Static_assert(sizeof(struct mount_info) == 320, "XAPI mount info size");
 
 struct xfile {
     uint64_t length;
@@ -165,6 +174,13 @@ int64_t xapi_file_call(struct guest *guest, uint64_t number, const uint64_t a[6]
 {
     if (number == 7388)
         return close_view(guest, a[0]);
+    if (number == XAPI_MOUNT_LIST) {
+        if (!a[1] || a[1] > MOUNT_LIMIT)
+            return -EINVAL;
+        const char root[XJ_PATH] = "/";
+        int error = guest_write(guest, a[0], root, sizeof(root));
+        return error ? error : 1;
+    }
     if (number == 7471) {
         if (a[1] > 65536)
             return -EINVAL;
@@ -172,7 +188,7 @@ int64_t xapi_file_call(struct guest *guest, uint64_t number, const uint64_t a[6]
     }
     switch (number) {
     case 7387: case 7416: case 7420: case 7421: case 7422: case 7423: case 7424:
-    case 7425: case 7444:
+    case 7425: case 7444: case XAPI_MOUNT_INFO:
         break;
     default:
         return XJ_UNHANDLED;
@@ -197,6 +213,14 @@ int64_t xapi_file_call(struct guest *guest, uint64_t number, const uint64_t a[6]
         return error ? error : volume_rename(&guest->volume, path, target);
     case 7425:
         return volume_create(&guest->volume, path, S_IFDIR | 0755, true, &node);
+    case XAPI_MOUNT_INFO: {
+        if (strcmp(path, "/")) {
+            error = volume_stat(&guest->volume, path, &node);
+            return error ? error : -ENODEV;
+        }
+        const struct mount_info info = {.name = "/", .filesystem = "sqlite"};
+        return guest_write(guest, a[1], &info, sizeof(info));
+    }
     default:
         break;
     }

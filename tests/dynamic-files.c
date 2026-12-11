@@ -10,6 +10,30 @@
 #include <unistd.h>
 
 extern int64_t xapi_RequestSpecialPermission(uint64_t permission);
+extern int64_t enter_syscall(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+
+static int check_mount(void)
+{
+    char path[1024];
+    struct {
+        uint64_t total, free, available;
+        uint32_t flags, reserved;
+        char name[256], filesystem[32];
+    } info;
+    if (enter_syscall(7509, (uintptr_t)path, 1, 0, 0, 0, 0) != 1 || strcmp(path, "/") ||
+        enter_syscall(7509, (uintptr_t)path, 0, 0, 0, 0, 0) != -EINVAL ||
+        enter_syscall(7509, (uintptr_t)path, 257, 0, 0, 0, 0) != -EINVAL ||
+        enter_syscall(7509, 0, 1, 0, 0, 0, 0) != -EFAULT)
+        return 17;
+    if (enter_syscall(7505, (uintptr_t)path, (uintptr_t)&info, 0, 0, 0, 0) ||
+        strcmp(info.name, "/") || strcmp(info.filesystem, "sqlite") || info.flags ||
+        info.total || info.free || info.available ||
+        enter_syscall(7505, (uintptr_t)"/user", (uintptr_t)&info, 0, 0, 0, 0) != -ENODEV ||
+        enter_syscall(7505, (uintptr_t)"/nonexistent", (uintptr_t)&info, 0, 0, 0, 0) != -ENOENT ||
+        enter_syscall(7505, (uintptr_t)path, 0, 0, 0, 0, 0) != -EFAULT)
+        return 18;
+    return 0;
+}
 
 static int check_directory(void)
 {
@@ -91,5 +115,6 @@ static int test_files(void)
 __attribute__((force_align_arg_pointer))
 void _start(void)
 {
-    _exit(test_files());
+    int result = test_files();
+    _exit(result ? result : check_mount());
 }

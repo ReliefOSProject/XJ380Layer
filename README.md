@@ -32,8 +32,9 @@ Each host user has a SQLite-backed virtual filesystem at
 `${XDG_DATA_HOME:-$HOME/.local/share}/xj380layer/volume.sqlite3`. Programs
 running under the same user and data directory share the volume. Guest paths
 resolve inside it. Package removal leaves the volume in the user's data
-directory. The native photo album uses `/users/guest/picture`. Its read, write
-and delete permission requests apply to that volume's guest account.
+directory. The XJ380 file manager's mount list shows the SQLite volume at
+`/`. The native photo album uses `/users/guest/picture`. Its read, write and
+delete permission requests apply to that volume's guest account.
 
 ```sh
 xj380 --import ./application.elf /user/application.elf
