@@ -282,23 +282,28 @@ static int control(struct audio_stream *stream, uint64_t command)
     snd_pcm_t *pcm = stream->pcm;
     int error = 0;
     switch (command) {
-    case 1:
-        if (status->state != AUDIO_READY)
+    case 1: case 3:
+        if (status->state == AUDIO_READY) {
+            if (status->pending)
+                error = snd_pcm_start(pcm);
+        } else if (command == 3 && status->state == AUDIO_PAUSED) {
+            if (snd_pcm_state(pcm) == SND_PCM_STATE_PAUSED)
+                error = snd_pcm_pause(pcm, 0);
+        } else {
             return -EINVAL;
-        if (status->pending)
-            error = snd_pcm_start(pcm);
+        }
         if (!error) {
             status->state = AUDIO_RUNNING;
             stream->drained = false;
         }
         return error;
-    case 2: case 3:
-        if (status->state != (command == 2 ? AUDIO_RUNNING : AUDIO_PAUSED))
+    case 2:
+        if (status->state != AUDIO_RUNNING)
             return -EINVAL;
         if (snd_pcm_state(pcm) != SND_PCM_STATE_PREPARED)
-            error = snd_pcm_pause(pcm, command == 2);
+            error = snd_pcm_pause(pcm, 1);
         if (!error)
-            status->state = command == 2 ? AUDIO_PAUSED : AUDIO_RUNNING;
+            status->state = AUDIO_PAUSED;
         return error;
     case 4:
         error = snd_pcm_drop(pcm);
