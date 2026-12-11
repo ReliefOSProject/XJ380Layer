@@ -26,7 +26,11 @@
     .if \argc < 1
         xor %edi, %edi
     .endif
-    mov $\number, %eax
+    .if \number > 0xffffffff
+        movabs $\number, %rax
+    .else
+        mov $\number, %eax
+    .endif
     syscall
     ret
     .size \name, . - \name
@@ -121,6 +125,7 @@ export_call xapi_RequestFileAccess,      7501, 2
 export_call xapi_WindowControl,          7510, 3
 export_call xapi_RunEnv,                 7520, 3
 export_call xapi_GetEnvironment,         7521, 3
+export_call xapi_GetLanguage,             128956723895689214, 0
 
 .macro audio_call name, op
     .global \name

@@ -252,6 +252,8 @@ int64_t system_call(struct guest *guest, uint64_t number, const uint64_t a[6])
     }
     case 7521:
         return environment_call(guest, a);
+    case UINT64_C(128956723895689214):
+        return guest->ui_language;
     default:
         return XJ_UNHANDLED;
     }

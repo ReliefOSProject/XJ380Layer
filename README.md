@@ -46,8 +46,10 @@ Import copies a host file to a path whose parent directory already exists in
 the guest volume. Export creates a new host file. Guest environment defaults
 are read from `/system/system.env` and `/users/guest/user.env`. The second
 file overrides the first, and `--env` overrides the launch environment.
-Values are passed as data. Add `--offline` to disable guest network access,
-or `--host-clipboard` to opt into X11 clipboard text sharing.
+XAPI applications obtain their session language from `LC_ALL`, `LC_MESSAGES`,
+or `LANG` in that order. The default is Simplified Chinese. Add `--offline` to
+disable guest network access, or `--host-clipboard` to opt into X11 clipboard
+text sharing.
 
 ## Run a batch
 

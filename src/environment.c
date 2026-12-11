@@ -202,6 +202,34 @@ char *const *environment_values(const struct guest *guest)
     return guest->environment ? guest->environment : default_entries;
 }
 
+static int ui_language(char *const entries[], size_t count)
+{
+    const char *locale = NULL;
+    const char *const variables[] = {"LC_ALL", "LC_MESSAGES", "LANG"};
+    for (size_t i = 0; i < sizeof(variables) / sizeof(variables[0]); i++) {
+        size_t length = strlen(variables[i]);
+        size_t slot = env_slot(entries, count, variables[i], length);
+        if (slot < count && entries[slot][length + 1]) {
+            locale = entries[slot] + length + 1;
+            break;
+        }
+    }
+    if (!locale)
+        return 0;
+
+    // Array indexes are the language identifiers in the XJ380 ABI.
+    static const char *const languages[] = {"zh_CN", "en", "zh_MS", "zh_TW", "ja", "fr", "de"};
+    size_t locale_length = strcspn(locale, ".@");
+    size_t language_length = strcspn(locale, "_-.@");
+    for (size_t i = 0; i < sizeof(languages) / sizeof(languages[0]); i++) {
+        size_t length = strlen(languages[i]);
+        if ((length == locale_length || length == language_length) &&
+            !strncmp(locale, languages[i], length))
+            return (int)i;
+    }
+    return 0;
+}
+
 int environment_start(struct guest *guest, char *const overrides[], char ***launch)
 {
     int error = reload_environment(guest);
@@ -224,6 +252,7 @@ int environment_start(struct guest *guest, char *const overrides[], char ***laun
         entries[slot] = overrides[i];
         count += slot == count;
     }
+    guest->ui_language = ui_language(entries, count);
     *launch = entries;
     return 0;
 }

@@ -165,6 +165,8 @@ void _start(int argc, char **argv, char **env)
         status = !env[2] || !equal(env[2], "LAYER=command");
     else if (argc == 2 && equal(argv[1], "empty-env"))
         status = !!env[0];
+    else if (argc == 3 && equal(argv[1], "language"))
+        status = call(128956723895689214, 0, 0, 0, 0) != argv[2][0] - '0';
     else
         status = test_child(argc, argv, env);
     call(60, status, 0, 0, 0);

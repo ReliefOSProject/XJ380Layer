@@ -53,6 +53,12 @@ printf '%s\n' 'File timestamps persisted across launches with nanosecond precisi
 printf '%s\n' 'Fork, exec, vfork, spawn, wait and inherited descriptor state passed'
 printf '%s\n' 'Terminal spawned a guest ELF with bidirectional PTY stdio'
 
+"$output/src/xj380" --guest /user/process.elf language 0
+"$output/src/xj380" --env LANG=ja_JP.UTF-8 --guest /user/process.elf language 4
+"$output/src/xj380" --env LANG=en_US --env LC_MESSAGES=zh_TW.UTF-8 --guest /user/process.elf language 3
+"$output/src/xj380" --env LANG=en_US --env LC_ALL=de_DE --guest /user/process.elf language 6
+printf '%s\n' 'Native UI language follows the guest locale'
+
 printf 'LAYER=system\nLITERAL="$(true) # UTF-8"\n' > "$xdg/system.env"
 printf '\357\273\277# Account variables\r\nexport LAYER = "account" # override\r\nEMPTY=\r\n' > "$xdg/user.env"
 "$output/src/xj380" --import "$xdg/system.env" /system/system.env
