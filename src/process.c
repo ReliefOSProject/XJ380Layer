@@ -65,7 +65,7 @@ static int64_t fork_guest(struct guest *guest)
 {
     if (guest->vfork_pipe >= 0)
         return -EINVAL;
-    if (thread_resources(guest) || audio_active(guest))
+    if (thread_resources(guest) || audio_active(guest) || xnet_busy())
         return -ENOTSUP;
     size_t limit = sizeof(guest->children) / sizeof(guest->children[0]);
     size_t slot = 0;

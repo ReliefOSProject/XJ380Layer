@@ -4,14 +4,33 @@
 
 #include <arpa/inet.h>
 #include <errno.h>
+#include <ifaddrs.h>
+#include <limits.h>
+#include <net/if.h>
+#include <netdb.h>
+#include <netinet/tcp.h>
 #include <poll.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
-enum object_kind { XNET_SOCKET_OBJECT, XNET_CANCEL_OBJECT };
+enum object_kind { XNET_SOCKET_OBJECT, XNET_CANCEL_OBJECT, XNET_RESOLVER_OBJECT };
+
+struct resolve_job {
+    _Atomic unsigned refs;
+    _Atomic int status;
+    char name[254];
+    int family;
+    uint16_t port;
+    uint64_t done_at;
+    struct xnet_endpoint endpoint;
+};
+
+static _Atomic unsigned active_resolvers;
 
 struct xnet_object {
     uint64_t handle;
@@ -19,6 +38,9 @@ struct xnet_object {
     int fd, state, connection_result;
     uint32_t family, transport, shutdown;
     bool signaled;
+    struct resolve_job *resolver;
+    uint64_t deadline, cancel;
+    int resolve_result;
 };
 
 struct xnet_state {
@@ -33,10 +55,23 @@ static struct xnet_object *find_object(struct guest *guest, uint64_t handle)
     return object->handle == handle ? object : NULL;
 }
 
+static void release_resolver(struct resolve_job *job)
+{
+    if (atomic_fetch_sub(&job->refs, 1) == 1)
+        free(job);
+}
+
+bool xnet_busy(void)
+{
+    return atomic_load(&active_resolvers) != 0;
+}
+
 static void destroy_object(struct xnet_object *object)
 {
     if (object->kind == XNET_SOCKET_OBJECT)
         close(object->fd);
+    if (object->kind == XNET_RESOLVER_OBJECT)
+        release_resolver(object->resolver);
     *object = (struct xnet_object){0};
 }
 
@@ -175,7 +210,7 @@ static int open_socket(struct guest *guest, const struct xnet_call *call)
 
 static uint64_t xnet_now(void)
 {
-    struct timespec now;
+    struct timespec now = {0};
     clock_gettime(CLOCK_MONOTONIC, &now);
     return (uint64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
 }
@@ -184,6 +219,130 @@ static bool canceled(struct guest *guest, uint64_t handle)
 {
     struct xnet_object *cancel = find_object(guest, handle);
     return handle && (!cancel || cancel->signaled);
+}
+
+static void *resolve_worker(void *value)
+{
+    struct resolve_job *job = value;
+    struct addrinfo hints = {.ai_family = job->family, .ai_socktype = SOCK_STREAM}, *entries;
+    int error = getaddrinfo(job->name, NULL, &hints, &entries);
+    int status;
+    if (!error) {
+        struct sockaddr_storage address = {0};
+        memcpy(&address, entries->ai_addr, entries->ai_addrlen);
+        save_endpoint(&job->endpoint, &address);
+        job->endpoint.port = job->port;
+        freeaddrinfo(entries);
+        status = 0;
+    } else {
+        switch (error) {
+        case EAI_AGAIN: status = -EAGAIN; break;
+        case EAI_MEMORY: status = -ENOMEM; break;
+        case EAI_SYSTEM: status = -errno; break;
+        default: status = -ENOENT; break;
+        }
+    }
+    job->done_at = xnet_now();
+    atomic_store(&job->status, status);
+    release_resolver(job);
+    atomic_fetch_sub(&active_resolvers, 1);
+    return NULL;
+}
+
+static int start_resolver(struct guest *guest, const struct xnet_call *call)
+{
+    struct xnet_resolve desc;
+    int error = guest_read(guest, &desc, call->input, sizeof(desc));
+    if (error)
+        return error;
+    if (desc.header.size != sizeof(desc) || desc.header.version != 1 || desc.reserved16 ||
+        desc.reserved[0] || desc.reserved[1] || !desc.timeout || desc.timeout > INT_MAX)
+        return -EINVAL;
+    if (desc.interface > 1)
+        return -ENODEV;
+    if (desc.family > XNET_IPV6)
+        return -EAFNOSUPPORT;
+    if (desc.cancel) {
+        struct xnet_object *cancel = find_object(guest, desc.cancel);
+        if (!cancel || cancel->kind != XNET_CANCEL_OBJECT)
+            return -EBADF;
+        if (cancel->signaled)
+            return -ECANCELED;
+    }
+    error = guest_check(guest, call->output, sizeof(uint64_t), PROT_WRITE);
+    if (error)
+        return error;
+    if (atomic_load(&active_resolvers) >= 8)
+        return -EAGAIN;
+    struct resolve_job *job = calloc(1, sizeof(*job));
+    if (!job)
+        return -ENOMEM;
+    error = guest_string(guest, desc.name, job->name, sizeof(job->name));
+    if (error || !job->name[0]) {
+        free(job);
+        return error ? error : -EINVAL;
+    }
+    job->family = desc.family ? host_family(desc.family) : AF_INET;
+    job->port = desc.port;
+    atomic_init(&job->refs, 2);
+    atomic_init(&job->status, -EINPROGRESS);
+    pthread_attr_t attr;
+    error = pthread_attr_init(&attr);
+    if (error) {
+        free(job);
+        return -error;
+    }
+    error = pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    uint64_t deadline = xnet_now() + desc.timeout;
+    if (!error) {
+        pthread_t thread;
+        atomic_fetch_add(&active_resolvers, 1);
+        error = pthread_create(&thread, &attr, resolve_worker, job);
+        if (error)
+            atomic_fetch_sub(&active_resolvers, 1);
+    }
+    pthread_attr_destroy(&attr);
+    if (error) {
+        free(job);
+        return -error;
+    }
+    return publish_object(guest, (struct xnet_object){.kind = XNET_RESOLVER_OBJECT, .resolver = job,
+        .deadline = deadline, .cancel = desc.cancel, .resolve_result = -EINPROGRESS}, call->output);
+}
+
+static int resolve_status(struct guest *guest, struct xnet_object *object)
+{
+    if (object->resolve_result == -EINPROGRESS) {
+        int result = atomic_load(&object->resolver->status);
+        if (canceled(guest, object->cancel))
+            result = -ECANCELED;
+        else if (result != -EINPROGRESS && object->resolver->done_at > object->deadline)
+            result = -ETIMEDOUT;
+        else if (result == -EINPROGRESS && xnet_now() >= object->deadline)
+            result = -ETIMEDOUT;
+        object->resolve_result = result;
+    }
+    return object->resolve_result;
+}
+
+static int write_array(struct guest *guest, const struct xnet_call *call, const void *values,
+                       uint32_t count, size_t element)
+{
+    int error = guest_write(guest, call->auxiliary, &count, sizeof(count));
+    if (error)
+        return error;
+    if (call->count < count)
+        return -ENOBUFS;
+    return guest_write(guest, call->output, values, count * element);
+}
+
+static int resolver_result(struct guest *guest, struct xnet_object *object, const struct xnet_call *call)
+{
+    int status = resolve_status(guest, object);
+    if (status)
+        return status == -EINPROGRESS ? -EAGAIN : status;
+    const struct xnet_endpoint *endpoint = &object->resolver->endpoint;
+    return write_array(guest, call, endpoint, 1, sizeof(*endpoint));
 }
 
 static int retry_after_wait(struct guest *guest, const struct xnet_call *call, uint64_t start)
@@ -259,9 +418,17 @@ static int wait_many(struct guest *guest, const struct xnet_call *call)
         for (size_t i = 0; i < call->count; i++) {
             struct xnet_object *object = find_object(guest, items[i].handle);
             uint32_t events = known[i] ? XNET_CLOSED : XNET_INVALID;
-            if (object)
-                events = object->kind == XNET_SOCKET_OBJECT ? socket_events(object) :
-                         object->signaled ? XNET_DONE : 0;
+            if (object) {
+                switch (object->kind) {
+                case XNET_SOCKET_OBJECT: events = socket_events(object); break;
+                case XNET_CANCEL_OBJECT: events = object->signaled ? XNET_DONE : 0; break;
+                case XNET_RESOLVER_OBJECT: {
+                    int status = resolve_status(guest, object);
+                    events = status == -EINPROGRESS ? 0 : XNET_DONE | (status ? XNET_ERROR : 0);
+                    break;
+                }
+                }
+            }
             items[i].ready = events & (items[i].events | XNET_ERROR | XNET_CLOSED | XNET_INVALID);
             ready += items[i].ready != 0;
         }
@@ -425,6 +592,114 @@ static int query_socket(struct guest *guest, struct xnet_object *object, uint64_
     return guest_write(guest, output, &info, sizeof(info));
 }
 
+static int get_socket_option(int fd, int level, int option, uint32_t *value)
+{
+    socklen_t bytes = sizeof(*value);
+    return getsockopt(fd, level, option, value, &bytes) < 0 ? -errno : 0;
+}
+
+static int set_socket_option(int fd, int level, int option, uint32_t value)
+{
+    return setsockopt(fd, level, option, &value, sizeof(value)) < 0 ? -errno : 0;
+}
+
+static int socket_options(struct guest *guest, struct xnet_object *object, const struct xnet_call *call)
+{
+    bool tcp = call->op == XNET_TCP_SET || call->op == XNET_TCP_GET;
+    bool set = call->op == XNET_TCP_SET || call->op == XNET_UDP_SET;
+    if (object->transport != (tcp ? XNET_TCP : XNET_UDP))
+        return -EOPNOTSUPP;
+    uint64_t address = set ? call->input : call->output;
+    size_t size = tcp ? sizeof(struct xnet_tcp_options) : sizeof(struct xnet_udp_options);
+    union {
+        struct xnet_tcp_options tcp;
+        struct xnet_udp_options udp;
+        struct xnet_header header;
+    } options = {0};
+    int error = guest_read(guest, &options, address, size);
+    if (error)
+        return error;
+    if (options.header.size != size || options.header.version != 1)
+        return -EINVAL;
+    if (tcp) {
+        struct xnet_tcp_options *opt = &options.tcp;
+        if (opt->reserved || (set && (opt->no_delay > 1 || opt->keepalive > 1 ||
+            opt->idle_ms > 32767000 || opt->interval_ms > 32767000 || opt->count > 127)))
+            return -EINVAL;
+        const int levels[] = {IPPROTO_TCP, SOL_SOCKET, IPPROTO_TCP, IPPROTO_TCP, IPPROTO_TCP};
+        const int names[] = {TCP_NODELAY, SO_KEEPALIVE, TCP_KEEPIDLE, TCP_KEEPINTVL, TCP_KEEPCNT};
+        uint32_t *fields[] = {&opt->no_delay, &opt->keepalive, &opt->idle_ms, &opt->interval_ms, &opt->count};
+        if (set) {
+            opt->idle_ms = (opt->idle_ms + 999) / 1000;
+            opt->interval_ms = (opt->interval_ms + 999) / 1000;
+        }
+        for (size_t i = 0; i < sizeof(names) / sizeof(*names) && !error; i++) {
+            if (!set)
+                error = get_socket_option(object->fd, levels[i], names[i], fields[i]);
+            else if (i < 2 || *fields[i])
+                error = set_socket_option(object->fd, levels[i], names[i], *fields[i]);
+        }
+        if (!set) {
+            opt->idle_ms *= 1000;
+            opt->interval_ms *= 1000;
+        }
+    } else {
+        if (options.udp.reserved || (set && options.udp.broadcast > 1))
+            return -EINVAL;
+        error = set ? set_socket_option(object->fd, SOL_SOCKET, SO_BROADCAST, options.udp.broadcast) :
+                      get_socket_option(object->fd, SOL_SOCKET, SO_BROADCAST, &options.udp.broadcast);
+    }
+    return error || set ? error : guest_write(guest, address, &options, size);
+}
+
+static int interface_addresses(struct guest *guest, const struct xnet_call *call)
+{
+    struct ifaddrs *addresses;
+    if (getifaddrs(&addresses) < 0)
+        return -errno;
+    struct xnet_interface_address values[8] = {0};
+    uint32_t count = 0;
+    for (struct ifaddrs *it = addresses; it && count < sizeof(values) / sizeof(*values); it = it->ifa_next) {
+        if (!it->ifa_addr || !(it->ifa_flags & IFF_UP) || !it->ifa_netmask)
+            continue;
+        int family = it->ifa_addr->sa_family;
+        if (family != AF_INET && family != AF_INET6)
+            continue;
+        struct sockaddr_storage address = {0}, mask = {0};
+        size_t size = family == AF_INET ? sizeof(struct sockaddr_in) : sizeof(struct sockaddr_in6);
+        memcpy(&address, it->ifa_addr, size);
+        memcpy(&mask, it->ifa_netmask, size);
+        struct xnet_endpoint endpoint, netmask;
+        save_endpoint(&endpoint, &address);
+        save_endpoint(&netmask, &mask);
+        values[count].address = endpoint.address;
+        for (size_t i = 0; i < sizeof(netmask.address.bytes); i++)
+            values[count].prefix += __builtin_popcount(netmask.address.bytes[i]);
+        count++;
+    }
+    freeifaddrs(addresses);
+    return write_array(guest, call, values, count, sizeof(*values));
+}
+
+static int interface_call(struct guest *guest, const struct xnet_call *call)
+{
+    if (call->argument > 1)
+        return -ENODEV;
+    if (call->op == XNET_ENUM)
+        return write_array(guest, call, &(uint32_t){1}, 1, sizeof(uint32_t));
+    if (call->op == XNET_ADDRESSES)
+        return interface_addresses(guest, call);
+    if (call->op == XNET_DNS_GET) {
+        struct xnet_dns_config config = {.header = {sizeof(config), 1}, .interface = 1, .method = 1};
+        int error = check_header(guest, call->output, sizeof(config));
+        return error ? error : guest_write(guest, call->output, &config, sizeof(config));
+    }
+    struct xnet_interface_info info = {.header = {sizeof(info), 1}, .id = 1, .flags = 3,
+        .name = "host", .generation = 1};
+    int error = check_header(guest, call->output, sizeof(info));
+    return error ? error : guest_write(guest, call->output, &info, sizeof(info));
+}
+
 static int64_t socket_call(struct guest *guest, struct xnet_object *object, const struct xnet_call *call)
 {
     switch (call->op) {
@@ -461,6 +736,8 @@ static int64_t socket_call(struct guest *guest, struct xnet_object *object, cons
         return 0;
     case XNET_QUERY:
         return query_socket(guest, object, call->output);
+    case XNET_TCP_GET: case XNET_TCP_SET: case XNET_UDP_GET: case XNET_UDP_SET:
+        return socket_options(guest, object, call);
     default:
         return -EOPNOTSUPP;
     }
@@ -484,7 +761,9 @@ int64_t xnet_call(struct guest *guest, uint64_t address)
             .wait_items = XNET_WAIT_ITEMS, .transfer_bytes = XNET_TRANSFER};
         if (!guest->options->offline) {
             info.present = 1;
-            info.features = 15;
+            info.features = 255;
+            info.dns_results = 1;
+            info.interfaces = 1;
         }
         return guest_write(guest, call.output, &info, sizeof(info));
     }
@@ -504,11 +783,19 @@ int64_t xnet_call(struct guest *guest, uint64_t address)
         return wait_many(guest, &call);
     case XNET_CANCEL_CREATE:
         return publish_object(guest, (struct xnet_object){.kind = XNET_CANCEL_OBJECT, .fd = -1}, call.output);
-    default:
+    case XNET_RESOLVE_START:
+        return start_resolver(guest, &call);
+    case XNET_ENUM: case XNET_INTERFACE: case XNET_ADDRESSES: case XNET_DNS_GET:
+        return interface_call(guest, &call);
+    case XNET_BIND: case XNET_LISTEN: case XNET_ACCEPT: case XNET_CONNECT:
+    case XNET_SEND: case XNET_RECEIVE: case XNET_SEND_TO: case XNET_RECEIVE_FROM:
+    case XNET_SHUTDOWN: case XNET_QUERY: case XNET_CLOSE: case XNET_CANCEL_SIGNAL:
+    case XNET_RESOLVE_RESULT: case XNET_TCP_GET: case XNET_TCP_SET:
+    case XNET_UDP_GET: case XNET_UDP_SET:
         break;
-    }
-    if (call.op > XNET_CANCEL_SIGNAL)
+    default:
         return -EOPNOTSUPP;
+    }
     struct xnet_object *object = find_object(guest, call.handle);
     if (!object)
         return -EBADF;
@@ -522,5 +809,7 @@ int64_t xnet_call(struct guest *guest, uint64_t address)
         object->signaled = true;
         return 0;
     }
+    if (call.op == XNET_RESOLVE_RESULT)
+        return object->kind == XNET_RESOLVER_OBJECT ? resolver_result(guest, object, &call) : -EBADF;
     return object->kind == XNET_SOCKET_OBJECT ? socket_call(guest, object, &call) : -EBADF;
 }

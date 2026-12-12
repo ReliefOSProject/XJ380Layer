@@ -124,6 +124,7 @@ void terminal_reset(struct guest *);
 int64_t network_call(struct guest *, uint64_t, const uint64_t[6]);
 int64_t xnet_call(struct guest *, uint64_t address);
 void xnet_close(struct guest *);
+bool xnet_busy(void);
 int64_t audio_call(struct guest *, const uint64_t[6]);
 bool audio_active(const struct guest *);
 void audio_close(struct guest *);

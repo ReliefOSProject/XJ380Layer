@@ -89,10 +89,51 @@ struct xnet_wait_item {
     uint64_t tag;
 };
 
+struct xnet_resolve {
+    struct xnet_header header;
+    uint64_t name;
+    uint32_t family, interface;
+    uint16_t port, reserved16;
+    uint32_t timeout;
+    uint64_t cancel, reserved[2];
+};
+
+struct xnet_interface_info {
+    struct xnet_header header;
+    uint32_t id, flags, mtu, ipv4_method, dhcp_state, connectivity;
+    unsigned char hardware[8];
+    char name[16];
+    uint64_t generation;
+    struct xnet_address gateway;
+};
+
+struct xnet_interface_address {
+    struct xnet_address address;
+    uint32_t prefix, reserved;
+};
+
+struct xnet_dns_config {
+    struct xnet_header header;
+    uint32_t interface, method, server_count, reserved;
+    struct xnet_address servers[2];
+};
+
+struct xnet_tcp_options {
+    struct xnet_header header;
+    uint32_t no_delay, keepalive, idle_ms, interval_ms, count, reserved;
+};
+
+struct xnet_udp_options {
+    struct xnet_header header;
+    uint32_t broadcast, reserved;
+};
+
 _Static_assert(sizeof(struct xnet_call) == 88, "XNet syscall envelope");
 _Static_assert(sizeof(struct xnet_endpoint) == 32, "XNet endpoint");
 _Static_assert(sizeof(struct xnet_socket_info) == 120, "XNet socket information");
 _Static_assert(sizeof(struct xnet_datagram) == 56, "XNet datagram information");
 _Static_assert(sizeof(struct xnet_wait_item) == 32, "XNet wait item");
+_Static_assert(sizeof(struct xnet_resolve) == 56, "XNet resolver descriptor");
+_Static_assert(sizeof(struct xnet_interface_info) == 88, "XNet interface information");
 
 #endif

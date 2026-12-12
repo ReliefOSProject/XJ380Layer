@@ -49,6 +49,13 @@ static int tcp(void)
         invoke((struct xnet_call){.op = XNET_CONNECT, .handle = client, .input = ADDRESS(&info.local),
                                   .io.timeout = 1000}))
         return 2;
+    struct xnet_tcp_options options = {.header = {sizeof(options), 1}, .no_delay = 1,
+        .keepalive = 1, .idle_ms = 4000, .interval_ms = 2000, .count = 3};
+    if (invoke((struct xnet_call){.op = XNET_TCP_SET, .handle = client, .input = ADDRESS(&options)}) ||
+        invoke((struct xnet_call){.op = XNET_TCP_GET, .handle = client, .output = ADDRESS(&options)}) ||
+        options.no_delay != 1 || options.keepalive != 1 || options.idle_ms != 4000 ||
+        options.interval_ms != 2000 || options.count != 3)
+        return 16;
     struct xnet_wait_item item = {.header = {sizeof(item), 1}, .handle = server, .events = XNET_ACCEPTABLE, .tag = 17};
     if (invoke((struct xnet_call){.op = XNET_WAIT, .output = ADDRESS(&item), .count = 1}) != 1 ||
         item.ready != XNET_ACCEPTABLE || item.tag != 17)
@@ -101,6 +108,11 @@ static int udp(int family, const struct xnet_endpoint *endpoint)
     struct xnet_socket_info info;
     if (!receiver || !sender || bind_socket(receiver, &info, endpoint))
         return 10;
+    struct xnet_udp_options options = {.header = {sizeof(options), 1}, .broadcast = 1};
+    if (invoke((struct xnet_call){.op = XNET_UDP_SET, .handle = sender, .input = ADDRESS(&options)}) ||
+        invoke((struct xnet_call){.op = XNET_UDP_GET, .handle = sender, .output = ADDRESS(&options)}) ||
+        options.broadcast != 1)
+        return 17;
     struct xnet_datagram datagram = {.header = {sizeof(datagram), 1}};
     struct xnet_call read = {.op = XNET_RECEIVE_FROM, .handle = receiver, .output = ADDRESS(incoming),
                              .auxiliary = ADDRESS(&datagram), .count = 2};
@@ -117,6 +129,39 @@ static int udp(int family, const struct xnet_endpoint *endpoint)
         return 13;
     read.io.cancel = cancel;
     return invoke(read) == -ECANCELED ? 0 : 14;
+}
+
+static int test_resolver(void)
+{
+    uint64_t handle = 0;
+    struct xnet_resolve desc = {.header = {sizeof(desc), 1}, .name = ADDRESS("localhost"),
+        .family = XNET_IPV4, .port = 3471, .timeout = 1000};
+    if (invoke((struct xnet_call){.op = XNET_RESOLVE_START, .input = ADDRESS(&desc), .output = ADDRESS(&handle)}) ||
+        !handle)
+        return 18;
+    struct xnet_wait_item item = {.header = {sizeof(item), 1}, .handle = handle, .events = XNET_DONE};
+    if (invoke((struct xnet_call){.op = XNET_WAIT, .output = ADDRESS(&item), .count = 1,
+                                 .io.timeout = 1000}) != 1 || item.ready != XNET_DONE)
+        return 19;
+    uint32_t required = 0;
+    struct xnet_endpoint endpoint = {0};
+    struct xnet_call result = {.op = XNET_RESOLVE_RESULT, .handle = handle, .output = ADDRESS(&endpoint),
+                               .auxiliary = ADDRESS(&required)};
+    if (invoke(result) != -ENOBUFS || required != 1)
+        return 20;
+    result.count = 1;
+    if (invoke(result) || endpoint.address.family != XNET_IPV4 || endpoint.address.bytes[0] != 127 ||
+        endpoint.port != 3471)
+        return 21;
+    uint32_t interface = 0;
+    if (invoke((struct xnet_call){.op = XNET_ENUM, .output = ADDRESS(&interface), .count = 1,
+                                  .auxiliary = ADDRESS(&required)}) || interface != 1 || required != 1)
+        return 22;
+    struct xnet_interface_address addresses[8];
+    if (invoke((struct xnet_call){.op = XNET_ADDRESSES, .argument = interface, .count = 8,
+            .output = ADDRESS(addresses), .auxiliary = ADDRESS(&required)}) || !required || required > 8)
+        return 23;
+    return 0;
 }
 
 void _start(int argc)
@@ -137,6 +182,8 @@ void _start(int argc)
             status = udp(XNET_IPV4, &loopback);
         if (!status)
             status = udp(XNET_IPV6, &ip6);
+        if (!status)
+            status = test_resolver();
     }
     syscall3(60, status, 0, 0);
     __builtin_unreachable();
