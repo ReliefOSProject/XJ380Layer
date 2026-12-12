@@ -55,14 +55,19 @@ void guest_signals_fork(struct guest *guest)
     guest->cpu->signals = 0;
 }
 
-int guest_signal_self(struct guest *guest, unsigned signum)
+static int queue_signal(struct Machine *cpu, unsigned signum)
 {
     if (signum == 0)
         return 0;
     if (unmaskable & (UINT64_C(1) << signum))
         return kill(getpid(), signum) < 0 ? -errno : 0;
-    guest->cpu->signals |= UINT64_C(1) << signum;
+    cpu->signals |= UINT64_C(1) << signum;
     return 0;
+}
+
+int guest_signal_self(struct guest *guest, unsigned signum)
+{
+    return queue_signal(thread_signal_target(guest, getpid()), signum);
 }
 
 void guest_signals_discard(struct guest *guest, struct Machine *cpu)
@@ -311,13 +316,102 @@ static int signal_stack(struct guest *guest, uint64_t source, uint64_t output)
     return error;
 }
 
+static int signal_wait(struct guest *guest, const uint64_t a[6])
+{
+    uint64_t set;
+    if (!a[0] || a[3] != sizeof(set))
+        return -EINVAL;
+    int error = guest_read(guest, &set, a[0], sizeof(set));
+    if (error)
+        return error;
+    set &= ~unmaskable;
+    struct timespec timeout, start;
+    if (a[2]) {
+        error = guest_read(guest, &timeout, a[2], sizeof(timeout));
+        if (error)
+            return error;
+        if (timeout.tv_sec < 0 || timeout.tv_nsec < 0 || timeout.tv_nsec >= 1000000000)
+            return -EINVAL;
+        if (clock_gettime(CLOCK_MONOTONIC, &start) < 0)
+            return -errno;
+    }
+    struct Machine *cpu = guest->cpu;
+    for (;;) {
+        if (!guest->active_thread)
+            cpu->signals |= atomic_exchange_explicit(&incoming, 0, memory_order_relaxed);
+        uint64_t matching = cpu->signals & set;
+        if (matching) {
+            int signo = __builtin_ctzll(matching);
+            if (a[1]) {
+                siginfo_t info = {.si_signo = signo};
+                error = guest_write(guest, a[1], &info, sizeof(info));
+                if (error)
+                    return error;
+            }
+            cpu->signals &= ~(UINT64_C(1) << signo);
+            return signo;
+        }
+        if (guest_signals_interrupting(guest, cpu))
+            return -EINTR;
+        struct timespec interval = {.tv_nsec = 1000000};
+        if (a[2]) {
+            struct timespec now;
+            if (clock_gettime(CLOCK_MONOTONIC, &now) < 0)
+                return -errno;
+            time_t seconds = timeout.tv_sec - (now.tv_sec - start.tv_sec);
+            long nanos = timeout.tv_nsec - (now.tv_nsec - start.tv_nsec);
+            if (nanos < 0) {
+                seconds--;
+                nanos += 1000000000;
+            } else if (nanos >= 1000000000) {
+                seconds++;
+                nanos -= 1000000000;
+            }
+            if (seconds < 0 || (!seconds && !nanos))
+                return -EAGAIN;
+            if (!seconds && nanos < interval.tv_nsec)
+                interval.tv_nsec = nanos;
+        }
+        if (!threads_run(guest))
+            nanosleep(&interval, NULL);
+    }
+}
+
+static int signal_thread(struct guest *guest, int group, int tid, int signum)
+{
+    if (group <= 0 || tid <= 0 || signum < 0 || signum >= XJ_SIGNAL_COUNT)
+        return -EINVAL;
+    struct Machine *cpu = group == getpid() ? thread_signal_target(guest, tid) : NULL;
+    return cpu ? queue_signal(cpu, signum) : -ESRCH;
+}
+
+static int signal_queue_thread(struct guest *guest, const uint64_t a[6])
+{
+    int signo = (int)a[2];
+    if (signo <= 0 || signo >= XJ_SIGNAL_COUNT)
+        return -EINVAL;
+    siginfo_t info;
+    int error = guest_read(guest, &info, a[3], sizeof(info));
+    if (error)
+        return error;
+    if (info.si_signo != signo)
+        return -EINVAL;
+    if (info.si_code > 0)
+        return -EPERM;
+    return signal_thread(guest, (int)a[0], (int)a[1], signo);
+}
+
 int64_t guest_signal_call(struct guest *guest, uint64_t number, const uint64_t a[6])
 {
     switch (number) {
     case 13: return signal_action(guest, a);
     case 14: return signal_mask(guest, a);
     case 15: return signal_return(guest);
+    case 128: return signal_wait(guest, a);
     case 131: return signal_stack(guest, a[0], a[1]);
+    case 200: return signal_thread(guest, getpid(), (int)a[0], (int)a[1]);
+    case 234: return signal_thread(guest, (int)a[0], (int)a[1], (int)a[2]);
+    case 297: return signal_queue_thread(guest, a);
     default: return XJ_UNHANDLED;
     }
 }

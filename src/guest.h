@@ -70,6 +70,7 @@ struct guest {
     uint64_t function_stack;
     unsigned call_depth;
     struct guest_thread *active_thread;
+    struct Machine *main_cpu;
     struct guest_thread *threads[XJ_THREAD_LIMIT];
     struct futex_wait *main_futex;
     struct tls_destructor *destructors;
@@ -128,6 +129,7 @@ bool threads_run(struct guest *);
 void threads_close(struct guest *);
 void thread_destruct(struct guest *);
 bool thread_resources(const struct guest *);
+struct Machine *thread_signal_target(struct guest *, int tid);
 int64_t guest_call(struct guest *, uint64_t, const uint64_t[6]);
 _Noreturn void guest_exit(struct guest *guest, int status);
 

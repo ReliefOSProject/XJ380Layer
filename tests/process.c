@@ -73,6 +73,8 @@ static int test_parent(void)
     char *const spawn_env[] = {"TEST=spawn", 0};
     int status;
     char value;
+    if (call(158, 0x1001, ADDRESS(path), 0, 0))
+        return 25;
     if (call(2, ADDRESS("/user/process-data"), 578, 0600, 0) != 3 ||
         call(1, 3, ADDRESS("ABC"), 3, 0) != 3 ||
         call(8, 3, 0, 0, 0) != 0 ||
@@ -81,6 +83,9 @@ static int test_parent(void)
 
     long child = call(57, 0, 0, 0, 0);
     if (!child) {
+        uint64_t gs;
+        if (call(158, 0x1004, ADDRESS(&gs), 0, 0) || gs != (uint64_t)path)
+            return 26;
         if (call(0, 3, ADDRESS(&value), 1, 0) != 1 || value != 'A')
             return 13;
         if (call(59, ADDRESS("/bin/sh"), 0, 0, 0) != -2)
@@ -203,7 +208,10 @@ static int test_environment(char **env)
 void _start(int argc, char **argv, char **env)
 {
     int status;
-    if (argc == 1)
+    uint64_t gs = 1;
+    if (call(158, 0x1004, ADDRESS(&gs), 0, 0) || gs)
+        status = 27;
+    else if (argc == 1)
         status = test_parent();
     else if (argc == 2 && equal(argv[1], "terminal"))
         status = test_terminal();

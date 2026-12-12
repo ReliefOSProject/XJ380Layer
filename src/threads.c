@@ -411,6 +411,8 @@ static void run_thread(struct guest *guest, struct guest_thread *thread)
     struct guest_thread *caller = guest->active_thread;
     uint64_t previous_stack = guest->function_stack;
     unsigned previous_depth = guest->call_depth;
+    if (!caller)
+        guest->main_cpu = previous;
     guest->active_thread = thread;
     guest->function_stack = thread->function_stack;
     guest->call_depth = 0;
@@ -431,8 +433,22 @@ static void run_thread(struct guest *guest, struct guest_thread *thread)
     guest->function_stack = previous_stack;
     guest->call_depth = previous_depth;
     guest->active_thread = caller;
+    if (!caller)
+        guest->main_cpu = NULL;
     if (reason == 3)
         guest_exit(guest, guest->status);
+}
+
+struct Machine *thread_signal_target(struct guest *guest, int tid)
+{
+    if (tid == getpid())
+        return guest->active_thread ? guest->main_cpu : guest->cpu;
+    for (size_t i = 0; i < XJ_THREAD_LIMIT; i++) {
+        struct guest_thread *thread = guest->threads[i];
+        if (thread && !thread->finished && thread->cpu->tid == tid)
+            return thread->cpu;
+    }
+    return NULL;
 }
 
 bool threads_run(struct guest *guest)

@@ -29,7 +29,7 @@ printf '%s\n' 'Static local-exec TLS initialized data, BSS and alignment passed'
 "$compiler" -D_GNU_SOURCE -nostdlib -static -no-pie -fno-stack-protector -Wl,-Ttext=0x200000 \
     -o "$output/tests/native-threads.elf" "$src/native-threads.c"
 timeout 15 "$output/src/xj380" "$output/tests/native-threads.elf"
-printf '%s\n' 'Native clone, TLS, thread sleeps, futexes and exit TID clearing passed'
+printf '%s\n' 'Native clone, TLS, GS, futexes, thread signals and exit TID clearing passed'
 
 "$compiler" -nostdlib -static -no-pie -Wl,-Ttext=0x200000 -o "$output/tests/volume.elf" "$src/volume.S"
 runners=
@@ -102,4 +102,4 @@ printf '%s\n' 'Packed environment, reload rollback, launch overrides and inherit
     -o "$output/tests/network.elf" "$src/network.c"
 "$output/src/xj380" "$output/tests/network.elf"
 "$output/src/xj380" --offline "$output/tests/network.elf" offline
-printf '%s\n' 'TCP, UDP, socket flags, DNS, offline mode and pipe select passed'
+printf '%s\n' 'TCP, UDP, socket flags, DNS, offline mode, select and ppoll passed'
