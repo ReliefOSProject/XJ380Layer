@@ -84,10 +84,14 @@ nonzero status in job order.
 - File and directory operations, POSIX directory streams, XAPI standard
   I/O streams and formatted output, descriptor I/O,
   process creation and waiting, shared-address-space `clone` threads, TLS,
-  in-process futex waits and wakes, signals, clocks, POSIX `umask`, TCP, UDP
-  and DNS.
+  GS base, in-process futex waits and wakes, signal waits, `ppoll`, clocks,
+  POSIX `umask`, and shared memory-file mappings.
+- POSIX networking and native XNet v1 for IPv4 and IPv6 TCP and UDP, asynchronous
+  DNS, cancellation, and read-only interface queries. XNet handles are scoped
+  to each guest image.
 - X11 windows, raster and SVG drawing, built-in XAPI fonts with text metrics
-  and caret positioning, controls, native file dialogs,
+  and caret positioning, controls, Paint checkpoints and checkboxes, client-decorated
+  windows, native keyboard and pointer events, native file dialogs,
   XIM, clipboard, animations, notifications, display size queries, and ALSA PCM
   playback.
 - XAPI TTF font handles load `XJ380F.ttf`, `XJ380C.ttf`, `XJ380L.ttf`, and
@@ -104,6 +108,9 @@ Set `XJ380_TRACE=1` to log guest syscall numbers and return values. For a
 compatibility report, include the application revision, how it was launched,
 and the failing operation or syscall.
 
+See [XSK2.1 compatibility](docs/xsk21.md) for covered interfaces, backend
+requirements and remaining gaps from that update.
+
 ## Build
 
 Use a Linux x86-64 host with C and C++17 compilers, GNU Make, pkg-config,
@@ -111,7 +118,8 @@ curl, tar, and coreutils. Install development headers for FLTK, SQLite, X11,
 Cairo, Pango, GdkPixbuf, GLib/GIO, json-c, librsvg (2.52 or newer), libpng,
 Fontconfig, and ALSA.
 The build uses the Linux 6.12 directory Kbuild rules and fixdep. The
-`check-gui` target also needs Xvfb, xauth, and xsel.
+`check-gui` target also needs Xvfb, xauth, and xsel. Install xdotool to include
+the native input event regression.
 
 ```sh
 make O=out fetch
