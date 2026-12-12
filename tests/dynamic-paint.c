@@ -4,6 +4,8 @@
 #include <stdint.h>
 #include <unistd.h>
 
+#include "../src/paint_abi.h"
+
 extern int64_t xapi_CreateWindow(uint64_t *, const void *);
 extern void xapi_DrawRect(uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, bool);
 extern int64_t xapi_ReadBuffer(uint64_t, int32_t, int32_t, uint32_t, uint32_t, uint8_t *);
@@ -15,6 +17,9 @@ extern int64_t xapi_SavePaintCheckpoint(uint64_t, uint64_t);
 extern int64_t xapi_RestorePaintCheckpoint(uint64_t, uint64_t, int32_t, int32_t, uint32_t, uint32_t);
 extern int64_t xapi_SavePaintWallpaper(uint64_t, uint64_t);
 extern int64_t xapi_RestorePaintWallpaper(uint64_t, uint64_t, int32_t, int32_t, uint32_t, uint32_t, bool);
+extern int64_t xapi_PaintControls(uint64_t, uint64_t, void *, uint32_t);
+extern void xapi_DrawCheckbox(uint64_t);
+extern int xapi_GetCheckbox(uint64_t);
 
 static int pixel(uint64_t window, int x, int y)
 {
@@ -64,7 +69,22 @@ static int check_paint(void)
         xapi_RestorePaintCheckpoint(window, paint, 1, 2, 2, 1) ||
         xapi_RestorePaintWallpaper(window, paint, 2, 2, 1, 1, false) || xapi_EndPaint(window, paint))
         return 8;
-    return pixel(window, 1, 2) || pixel(window, 2, 2) != 0x00ff00 ? 9 : 0;
+    if (pixel(window, 1, 2) || pixel(window, 2, 2) != 0x00ff00)
+        return 9;
+
+    struct paint_control checkbox = {.key = 0x123456789, .type = PAINT_CHECKBOX, .x = 3, .y = 6, .value = -1};
+    paint = xapi_BeginPaint(window, 64, 48);
+    if (paint < 0 || xapi_PaintControls(window, paint, &checkbox, 1) || xapi_GetCheckbox(checkbox.key))
+        return 10;
+    xapi_CancelPaint(window, paint);
+    if (xapi_GetCheckbox(checkbox.key))
+        return 11;
+    paint = xapi_BeginPaint(window, 64, 48);
+    if (paint < 0 || xapi_PaintControls(window, paint, &checkbox, 1) || xapi_EndPaint(window, paint) ||
+        xapi_GetCheckbox(checkbox.key) != 1 || xapi_GetCheckbox(checkbox.key + 1))
+        return 12;
+    xapi_DrawCheckbox(checkbox.key);
+    return 0;
 }
 
 void _start(void)

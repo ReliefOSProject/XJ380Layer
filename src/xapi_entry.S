@@ -127,6 +127,8 @@ export_call xapi_RequestSpecialPermission, 7502, 1
 export_call xapi_WindowControl,          7510, 3
 export_call xapi_RunEnv,                 7520, 3
 export_call xapi_GetEnvironment,         7521, 3
+export_call xapi_DrawCheckbox,           7522, 1
+export_call xapi_GetCheckbox,            7523, 1
 export_call xapi_GetLanguage,             128956723895689214, 0
 
 .macro audio_call name, op

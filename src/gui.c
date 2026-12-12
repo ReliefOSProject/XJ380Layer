@@ -102,7 +102,7 @@ struct window {
     cairo_surface_t *checkpoints[CHECKPOINT_COUNT], *pending_checkpoints[CHECKPOINT_COUNT];
     int width, height;
     unsigned flags;
-    bool timed, menu_open, paint_resized;
+    bool timed, menu_open, paint_invalidated;
     bool keyboard_focus, input_focus, ime_position;
     unsigned ime_flags;
     int menu_x, menu_y;
@@ -211,7 +211,16 @@ static void draw_control(cairo_t *cr, const struct control *control, bool focus)
     color(cr, focus ? 0x3b80c3 : 0x9aa1a9, false);
     cairo_set_line_width(cr, 1);
     cairo_stroke(cr);
-    if (control->type == 4) {
+    if (control->type == PAINT_CHECKBOX) {
+        if (control->value) {
+            color(cr, 0x21588d, false);
+            cairo_set_line_width(cr, 2);
+            cairo_move_to(cr, x + width * .23, y + height * .52);
+            cairo_line_to(cr, x + width * .43, y + height * .71);
+            cairo_line_to(cr, x + width * .78, y + height * .29);
+            cairo_stroke(cr);
+        }
+    } else if (control->type == 4) {
         int length = height > width ? height : width;
         int max = length - control->extent;
         int value = control->value < 0 ? 0 : control->value > max ? max : control->value;
@@ -1253,7 +1262,7 @@ static void replace_backing(struct window *window, int width, int height)
     window->width = width;
     window->height = height;
     window->pixels = pixels;
-    window->paint_resized = window->paint != NULL;
+    window->paint_invalidated = window->paint != NULL;
     clear_checkpoints(window->checkpoints);
     cairo_xlib_surface_set_size(window->output, width, height);
 }
@@ -1269,8 +1278,10 @@ static bool on_control_click(struct guest *guest, struct window *window, int x, 
             window->focused = control->native;
             present(guest->gui, window);
         } else {
-            if (control->type == 2)
+            if (control->type == 2 || control->type == PAINT_CHECKBOX)
                 control->value = !control->value;
+            if (control->type == PAINT_CHECKBOX && window->paint)
+                window->paint_invalidated = true;
             if (control->type == 4)
                 control->value = (control->height > control->width ? y - control->y : x - control->x);
             present(guest->gui, window);
@@ -2203,14 +2214,14 @@ static int64_t paint_call(struct guest *guest, const uint64_t a[6])
         window->paint = copy_backing(window->pixels);
         if (!window->paint)
             return -ENOMEM;
-        window->paint_resized = false;
+        window->paint_invalidated = false;
         window->paint_handle = PAINT_TAG | ++guest->gui->serial;
         return (int64_t)window->paint_handle;
     }
     if (!window->paint || window->paint_handle != a[2])
         return -EINVAL;
     if (a[0] >= PAINT_BITMAP_OVER && a[0] <= PAINT_RESTORE_OPAQUE_WALLPAPER) {
-        if (window->paint_resized)
+        if (window->paint_invalidated)
             return -EAGAIN;
         if (a[0] == PAINT_BITMAP_OVER)
             return paint_bitmap_over(guest, window->paint, a[3]);
@@ -2225,17 +2236,23 @@ static int64_t paint_call(struct guest *guest, const uint64_t a[6])
         if (!pending)
             return -ENOMEM;
         for (size_t i = 0; !error && i < desc.count; i++) {
-            struct {
-                uint64_t key, id;
-                uint32_t type, flags;
-                int32_t x, y, width, height, value, extent;
-                char text[RETURN_TEXT_LIMIT];
-            } item;
+            struct paint_control item;
             uint64_t item_address = desc.items + i * sizeof(item);
             error = guest_read(guest, &item, item_address, sizeof(item));
             if (error)
                 break;
-            if (item.type < 1 || item.type > 5 || item.width <= 0 || item.height <= 0) {
+            if (item.type == PAINT_CHECKBOX) {
+                item.width = item.width ? item.width : PAINT_CHECKBOX_SIZE;
+                item.height = item.height ? item.height : PAINT_CHECKBOX_SIZE;
+                if (!item.key || item.flags || item.width < PAINT_CHECKBOX_SIZE ||
+                    item.height < PAINT_CHECKBOX_SIZE || item.x < 0 || item.y < 0 ||
+                    item.x > window->width - item.width || item.y > window->height - item.height) {
+                    error = -EINVAL;
+                    break;
+                }
+                item.value = !!item.value;
+            }
+            if (item.type < 1 || item.type > PAINT_CHECKBOX || item.width <= 0 || item.height <= 0) {
                 error = -EINVAL;
                 break;
             }
@@ -2264,7 +2281,7 @@ static int64_t paint_call(struct guest *guest, const uint64_t a[6])
         return -EINVAL;
     int error = 0;
     if (a[0] == 1) {
-        if (window->paint_resized) {
+        if (window->paint_invalidated) {
             error = -EAGAIN;
         } else {
             cairo_surface_destroy(window->pixels);
@@ -2289,6 +2306,27 @@ static int64_t paint_call(struct guest *guest, const uint64_t a[6])
     free(window->pending_controls);
     window->pending_controls = NULL;
     return error;
+}
+
+static int checkbox_call(struct gui *gui, uint64_t key, bool redraw)
+{
+    if (!gui || !key)
+        return 0;
+    for (size_t i = 0; i < WINDOW_LIMIT; i++) {
+        struct window *window = gui->windows[i];
+        if (!window)
+            continue;
+        for (size_t j = 0; j < CONTROL_LIMIT; j++) {
+            const struct control *control = &window->controls[j];
+            if (control->type != PAINT_CHECKBOX || control->id != key)
+                continue;
+            if (!redraw)
+                return control->value;
+            present(gui, window);
+            break;
+        }
+    }
+    return 0;
 }
 
 static int register_menu(struct guest *guest, struct window *window, uint64_t address, uint64_t count)
@@ -2535,6 +2573,8 @@ int64_t gui_call(struct guest *guest, uint64_t number, const uint64_t a[6])
         return clipboard_window_call(guest, a);
     case 7494:
         return paint_call(guest, a);
+    case 7522: case 7523:
+        return checkbox_call(gui, a[0], number == 7522);
     case TEXT_LAYOUT_SYSCALL:
         return layout_text(guest, a[0]);
     case 7410: case 7411: case 7432:

@@ -12,6 +12,15 @@ enum {
     PAINT_RESTORE_WALLPAPER,
     PAINT_RESTORE_OPAQUE_WALLPAPER,
     PAINT_BITMAP_LIMIT = 4 * 1024 * 1024,
+    PAINT_CHECKBOX = 6,
+    PAINT_CHECKBOX_SIZE = 18,
+};
+
+struct paint_control {
+    uint64_t key, native_id;
+    uint32_t type, flags;
+    int32_t x, y, width, height, value, extent;
+    char text[256];
 };
 
 struct paint_rect {
@@ -27,5 +36,6 @@ struct paint_bitmap {
 
 _Static_assert(sizeof(struct paint_bitmap) == 32, "XJ380 bitmap ABI");
 _Static_assert(sizeof(struct paint_rect) == 16, "XJ380 paint rectangle ABI");
+_Static_assert(sizeof(struct paint_control) == 304, "XJ380 paint control ABI");
 
 #endif
