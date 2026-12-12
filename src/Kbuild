@@ -12,11 +12,12 @@ CFLAGS_xapi_format.o += $(guest_cflags)
 CFLAGS_xapi_guest.o += $(guest_cflags)
 CFLAGS_xapi_stdio.o += $(guest_cflags)
 CFLAGS_xapi_text.o += $(guest_cflags)
+CFLAGS_xapi_xnet.o += $(guest_cflags)
 targets += libxapi.so.1 libnative-runtime.so.1
 quiet_cmd_xapi_link = LD      $@
       cmd_xapi_link = $(CC) -nostdlib -shared -Wl,-soname,$(@F),--hash-style=both,--build-id=none,-z,separate-code,-z,noexecstack,-z,relro,-z,now,-z,defs -o $@ $(real-prereqs)
 
-$(obj)/libxapi.so.1: $(addprefix $(obj)/,xapi_runtime.o xapi_format.o xapi_guest.o xapi_stdio.o xapi_text.o xapi_entry.o native_abi.o) FORCE
+$(obj)/libxapi.so.1: $(addprefix $(obj)/,xapi_runtime.o xapi_format.o xapi_guest.o xapi_stdio.o xapi_text.o xapi_xnet.o xapi_entry.o native_abi.o) FORCE
 	$(call if_changed,xapi_link)
 
 $(obj)/libnative-runtime.so.1: $(obj)/native_runtime.o FORCE

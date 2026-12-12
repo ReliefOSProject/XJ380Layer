@@ -12,6 +12,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -812,4 +813,48 @@ int64_t xnet_call(struct guest *guest, uint64_t address)
     if (call.op == XNET_RESOLVE_RESULT)
         return object->kind == XNET_RESOLVER_OBJECT ? resolver_result(guest, object, &call) : -EBADF;
     return object->kind == XNET_SOCKET_OBJECT ? socket_call(guest, object, &call) : -EBADF;
+}
+
+int xnet_address_call(struct guest *guest, const uint64_t a[6])
+{
+    char text[INET6_ADDRSTRLEN + 12];
+    struct xnet_address address = {0};
+    if (!a[0]) {
+        int error = guest_string(guest, a[1], text, sizeof(text));
+        if (error)
+            return error;
+        char *scope = strchr(text, '%');
+        if (scope) {
+            *scope++ = 0;
+            if (!*scope || strspn(scope, "0123456789") != strlen(scope))
+                return -EINVAL;
+            unsigned long id = strtoul(scope, NULL, 10);
+            if (id > UINT32_MAX)
+                return -EINVAL;
+            address.scope = id;
+        }
+        if (!scope && inet_pton(AF_INET, text, address.bytes) == 1)
+            address.family = XNET_IPV4;
+        else if (inet_pton(AF_INET6, text, address.bytes) == 1)
+            address.family = XNET_IPV6;
+        else
+            return -EINVAL;
+        return guest_write(guest, a[2], &address, sizeof(address));
+    }
+    if (a[0] != 1)
+        return -EINVAL;
+    int error = guest_read(guest, &address, a[1], sizeof(address));
+    if (error)
+        return error;
+    int family = host_family(address.family);
+    if (!family || (family == AF_INET && address.scope))
+        return -EINVAL;
+    if (!inet_ntop(family, address.bytes, text, sizeof(text)))
+        return -errno;
+    size_t length = strlen(text);
+    if (address.scope)
+        length += snprintf(text + length, sizeof(text) - length, "%%%u", address.scope);
+    if (length + 1 > a[3])
+        return -ENOSPC;
+    return guest_write(guest, a[2], text, length + 1);
 }

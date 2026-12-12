@@ -2,6 +2,7 @@
 #include "elf.h"
 #include "gui.h"
 #include "clipboard.h"
+#include "xnet_abi.h"
 
 #include <errno.h>
 #include <inttypes.h>
@@ -56,6 +57,8 @@ static int64_t dispatch(struct guest *guest, uint64_t number, const uint64_t arg
         return audio_call(guest, args);
     case 7503:
         return xnet_call(guest, args[0]);
+    case XJ_NET_ADDRESS:
+        return xnet_address_call(guest, args);
     case XJ_RTLD_FINI:
         return guest->active_thread ? -EINVAL : rtld_finish(guest);
     case 60:

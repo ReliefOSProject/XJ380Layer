@@ -109,3 +109,10 @@ printf '%s\n' 'TCP, UDP, socket flags, DNS, offline mode, select and ppoll passe
 timeout 15 "$output/src/xj380" "$output/tests/xnet.elf"
 "$output/src/xj380" --offline "$output/tests/xnet.elf" offline
 printf '%s\n' 'Native XNet handles, TCP, IPv4/IPv6 UDP, 256 KiB transfers, readiness and cancellation passed'
+
+"$compiler" -nostdlib -fPIC -pie -ffreestanding -fno-stack-protector \
+    -Wl,--dynamic-linker,/system/lib/ld-xj380-x86_64.so.1,-z,now \
+    -o "$output/tests/dynamic-xnet.elf" "$src/dynamic-xnet.c" "$src/../src/native_abi.S" \
+    -L"$output/src" -l:libxapi.so.1
+"$output/src/xj380" "$output/tests/dynamic-xnet.elf"
+printf '%s\n' 'Dynamic XNet exports, address conversion, and unavailable Wi-Fi reporting passed'
