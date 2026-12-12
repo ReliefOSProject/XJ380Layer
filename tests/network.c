@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <stdint.h>
 #include <errno.h>
+#include <poll.h>
+#include <signal.h>
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
+#include <time.h>
 
 static long call(long number, long first, long second, long third, long fourth, long fifth, long sixth)
 {
@@ -113,6 +116,50 @@ static int check_select(void)
     return 0;
 }
 
+static volatile int delivered;
+
+static void handle_signal(int signum)
+{
+    delivered = signum;
+}
+
+__attribute__((naked)) static void restore_signal(void)
+{
+    __asm__("mov $15, %eax; syscall; ud2");
+}
+
+static int check_ppoll(void)
+{
+    int pipe[2];
+    if (call(22, PTR(pipe), 0, 0, 0, 0, 0))
+        return 17;
+    struct pollfd fds[] = {{.fd = pipe[0], .events = POLLIN},
+                           {.fd = pipe[1], .events = POLLOUT}};
+    struct timespec left = {1, 0};
+    if (call(271, PTR(fds), 2, PTR(&left), 0, 0, 0) != 1 ||
+        fds[0].revents || fds[1].revents != POLLOUT || left.tv_sec)
+        return 18;
+    left = (struct timespec){.tv_nsec = 2000000};
+    if (call(271, PTR(fds), 1, PTR(&left), 0, 0, 0) || left.tv_sec || left.tv_nsec)
+        return 19;
+    const uint64_t blocked = UINT64_C(1) << SIGUSR1, unblocked = 0;
+    const uint64_t action[] = {PTR(handle_signal), 0, PTR(restore_signal), 0};
+    long pid = call(39, 0, 0, 0, 0, 0, 0);
+    if (call(13, SIGUSR1, PTR(action), 0, 8, 0, 0) ||
+        call(14, 0, PTR(&blocked), 0, 8, 0, 0) ||
+        call(62, pid, SIGUSR1, 0, 0, 0, 0) || delivered)
+        return 20;
+    left = (struct timespec){1, 0};
+    if (call(271, 0, 0, PTR(&left), PTR(&unblocked), 8, 0) != -EINTR ||
+        delivered != SIGUSR1 || (!left.tv_sec && !left.tv_nsec))
+        return 21;
+    uint64_t current = 0;
+    if (call(14, 0, 0, PTR(&current), 8, 0, 0) || current != blocked ||
+        call(271, 0, 0, PTR(&left), PTR(&unblocked), 4, 0) != -EINVAL)
+        return 22;
+    return 0;
+}
+
 void _start(int argc, char **argv)
 {
     const char *path = "/run/dns/resolve";
@@ -128,6 +175,8 @@ void _start(int argc, char **argv)
             status = check_dns(fd);
         if (!status)
             status = check_select();
+        if (!status)
+            status = check_ppoll();
     }
     call(60, status, 0, 0, 0, 0, 0);
     __builtin_unreachable();

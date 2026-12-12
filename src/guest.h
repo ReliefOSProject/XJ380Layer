@@ -51,6 +51,8 @@ struct guest {
     struct volume_task task;
     struct guest_sigaction signal_actions[XJ_SIGNAL_COUNT];
     struct saved_signal *signal_frames;
+    uint64_t signal_mask_before_wait;
+    bool restore_signal_mask;
     int vfork_pipe;
     int terminal_master;
     bool terminal_owner, terminal_child;
@@ -105,6 +107,8 @@ void guest_signals_discard(struct guest *, struct Machine *);
 void guest_signals_exec(struct guest *, struct Machine *);
 void guest_signals_poll(struct guest *);
 bool guest_signals_interrupting(const struct guest *, const struct Machine *);
+int guest_signal_wait_mask(struct guest *, uint64_t address, size_t size, uint64_t *saved);
+void guest_signal_finish_wait(struct guest *, uint64_t saved, bool interrupted);
 int guest_signal_self(struct guest *, unsigned);
 int64_t guest_signal_call(struct guest *, uint64_t, const uint64_t[6]);
 void task_register(struct guest *, const char *);

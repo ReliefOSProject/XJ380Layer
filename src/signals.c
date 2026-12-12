@@ -125,7 +125,8 @@ static void default_action(struct guest *guest, int signum)
     }
 }
 
-static int enter_handler(struct guest *guest, int signum, struct guest_sigaction *action)
+static int enter_handler(struct guest *guest, int signum, struct guest_sigaction *action,
+                         uint64_t restore_mask)
 {
     struct Machine *cpu = guest->cpu;
     uint32_t alt_flags = Get32(cpu->sigaltstack.flags);
@@ -148,7 +149,7 @@ static int enter_handler(struct guest *guest, int signum, struct guest_sigaction
         return -ENOMEM;
     *frame = (struct saved_signal){
         .next = guest->signal_frames, .cpu = cpu, .stack = stack,
-        .ip = cpu->ip, .mask = cpu->sigmask, .flags = cpu->flags, .mxcsr = cpu->mxcsr,
+        .ip = cpu->ip, .mask = restore_mask, .flags = cpu->flags, .mxcsr = cpu->mxcsr,
         .alt_flags = alt_flags, .fpu = cpu->fpu,
     };
     memcpy(frame->registers, cpu->beg, sizeof(frame->registers));
@@ -173,6 +174,8 @@ static int enter_handler(struct guest *guest, int signum, struct guest_sigaction
 void guest_signals_poll(struct guest *guest)
 {
     struct Machine *cpu = guest->cpu;
+    uint64_t saved = guest->restore_signal_mask ? guest->signal_mask_before_wait : cpu->sigmask;
+    guest->restore_signal_mask = false;
     if (!guest->active_thread)
         cpu->signals |= atomic_exchange_explicit(&incoming, 0, memory_order_relaxed);
     uint64_t pending = cpu->signals & ~cpu->sigmask;
@@ -188,9 +191,34 @@ void guest_signals_poll(struct guest *guest)
             default_action(guest, signum);
             continue;
         }
-        if (enter_handler(guest, signum, action))
+        if (enter_handler(guest, signum, action, saved))
             guest_exit(guest, 128 + SIGSEGV);
-        break;
+        return;
+    }
+    cpu->sigmask = saved;
+}
+
+int guest_signal_wait_mask(struct guest *guest, uint64_t address, size_t size, uint64_t *saved)
+{
+    uint64_t mask;
+    if (size != sizeof(mask))
+        return -EINVAL;
+    int error = guest_read(guest, &mask, address, sizeof(mask));
+    if (error)
+        return error;
+    *saved = guest->cpu->sigmask;
+    guest->cpu->sigmask = mask & ~unmaskable;
+    return 0;
+}
+
+void guest_signal_finish_wait(struct guest *guest, uint64_t saved, bool interrupted)
+{
+    if (interrupted) {
+        // Deliver under the temporary mask, then restore the caller's mask on sigreturn.
+        guest->signal_mask_before_wait = saved;
+        guest->restore_signal_mask = true;
+    } else {
+        guest->cpu->sigmask = saved;
     }
 }
 

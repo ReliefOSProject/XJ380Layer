@@ -666,7 +666,8 @@ static int wait_fds(struct guest *guest, struct pollfd guests[], size_t count,
     return result;
 }
 
-static int64_t poll_fds(struct guest *guest, uint64_t address, uint64_t count, int timeout)
+static int poll_guest_fds(struct guest *guest, uint64_t address, uint64_t count,
+                          const struct timespec *duration)
 {
     if (count > XJ_FDS)
         return -EINVAL;
@@ -675,11 +676,87 @@ static int64_t poll_fds(struct guest *guest, uint64_t address, uint64_t count, i
     int error = guest_read(guest, fds, address, bytes);
     if (error)
         return error;
-    struct timespec duration = {timeout / 1000, (timeout % 1000) * 1000000L};
-    int result = wait_fds(guest, fds, count, timeout < 0 ? NULL : &duration);
+    int result = wait_fds(guest, fds, count, duration);
     if (result < 0)
         return result;
     error = guest_write(guest, address, fds, bytes);
+    return error ? error : result;
+}
+
+static int ppoll_guest_fds(struct guest *guest, const uint64_t a[6])
+{
+    if (a[1] > XJ_FDS)
+        return -EINVAL;
+    struct timespec left = {0}, start = {0};
+    if (a[2]) {
+        int error = guest_read(guest, &left, a[2], sizeof(left));
+        if (!error)
+            error = guest_check(guest, a[2], sizeof(left), PROT_WRITE);
+        if (error)
+            return error;
+        if (left.tv_sec < 0 || left.tv_nsec < 0 || left.tv_nsec >= 1000000000)
+            return -EINVAL;
+        if (clock_gettime(CLOCK_MONOTONIC, &start) < 0)
+            return -errno;
+    }
+
+    struct pollfd fds[XJ_FDS];
+    size_t bytes = a[1] * sizeof(*fds);
+    int result = guest_read(guest, fds, a[0], bytes);
+    if (!result)
+        result = guest_check(guest, a[0], bytes, PROT_WRITE);
+    uint64_t saved = 0;
+    if (!result && a[3])
+        result = guest_signal_wait_mask(guest, a[3], a[4], &saved);
+    if (result)
+        return result;
+
+    for (;;) {
+        struct timespec interval = {0, 1000000};
+        if (a[2] && !left.tv_sec && left.tv_nsec < interval.tv_nsec)
+            interval = left;
+        bool interrupted = guest_signals_interrupting(guest, guest->cpu);
+        if (interrupted)
+            interval = (struct timespec){0};
+        result = wait_fds(guest, fds, a[1], &interval);
+        if (result <= 0 && (interrupted || guest_signals_interrupting(guest, guest->cpu)))
+            result = -EINTR;
+        else if (result == -EINTR)
+            result = 0;
+
+        if (a[2]) {
+            struct timespec now;
+            if (clock_gettime(CLOCK_MONOTONIC, &now) < 0) {
+                result = -errno;
+                break;
+            }
+            left.tv_sec -= now.tv_sec - start.tv_sec;
+            left.tv_nsec -= now.tv_nsec - start.tv_nsec;
+            if (left.tv_nsec < 0) {
+                left.tv_sec--;
+                left.tv_nsec += 1000000000;
+            } else if (left.tv_nsec >= 1000000000) {
+                left.tv_sec++;
+                left.tv_nsec -= 1000000000;
+            }
+            if (left.tv_sec < 0)
+                left = (struct timespec){0};
+            start = now;
+        }
+        if (result || (a[2] && !left.tv_sec && !left.tv_nsec))
+            break;
+        threads_run(guest);
+    }
+    if (a[3])
+        guest_signal_finish_wait(guest, saved, result == -EINTR);
+    if (a[2] && (result >= 0 || result == -EINTR)) {
+        int error = guest_write(guest, a[2], &left, sizeof(left));
+        if (error)
+            return error;
+    }
+    if (result < 0)
+        return result;
+    int error = guest_write(guest, a[0], fds, bytes);
     return error ? error : result;
 }
 
@@ -954,8 +1031,13 @@ int64_t file_call(struct guest *guest, uint64_t number, const uint64_t a[6])
         return a[0] ? file_stat(guest, AT_FDCWD, a[0], a[1], 0) : -EFAULT;
     case 5:
         return fd == AT_FDCWD ? -EBADF : file_stat(guest, fd, 0, a[1], 0);
-    case 7:
-        return poll_fds(guest, a[0], a[1], (int)a[2]);
+    case 7: {
+        int timeout = (int)a[2];
+        struct timespec duration = {timeout / 1000, (timeout % 1000) * 1000000L};
+        return poll_guest_fds(guest, a[0], a[1], timeout < 0 ? NULL : &duration);
+    }
+    case 271:
+        return ppoll_guest_fds(guest, a);
     case 8:
         return file_seek(guest, fd, (int64_t)a[1], (int)a[2]);
     case 16:
