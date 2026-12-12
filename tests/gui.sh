@@ -18,6 +18,22 @@ xj380=$output/src/xj380
 printf '%s\n' 'Partial paints, native PNGs, and fullscreen windows passed'
 
 src=$(dirname "$0")
+if command -v xdotool >/dev/null 2>&1; then
+    "$compiler" -nostdlib -static -no-pie -fno-stack-protector -Wl,-Ttext=0x200000 \
+        -o "$output/tests/native-window.elf" "$src/native-window.c"
+    "$xj380" "$output/tests/native-window.elf" >"$xdg/window-ready" &
+    window_probe=$!
+    for attempt in 1 2 3 4 5 6 7 8 9 10; do
+        test ! -s "$xdg/window-ready" || break
+        sleep .1
+    done
+    test -s "$xdg/window-ready"
+    window=$(xdotool search --name '^XJ380 native input ABI$')
+    xdotool windowfocus "$window" mousemove --window "$window" 81 73 click 1 click 4 key a mousemove 0 0
+    wait "$window_probe"
+    printf '%s\n' 'Native window state, keyboard focus, evdev keys, pointer buttons and wheel passed'
+fi
+
 "$compiler" -nostdlib -static -no-pie -fno-stack-protector -Wl,-Ttext=0x200000 \
     -o "$output/tests/font-setup.elf" "$src/font-setup.c"
 "$xj380" "$output/tests/font-setup.elf"

@@ -6,6 +6,7 @@
 #include "xapi_text.h"
 
 #include <X11/Xatom.h>
+#include <X11/XKBlib.h>
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <X11/keysym.h>
@@ -14,6 +15,7 @@
 #include <fcntl.h>
 #include <gdk-pixbuf/gdk-pixbuf.h>
 #include <librsvg/rsvg.h>
+#include <linux/input-event-codes.h>
 #include <math.h>
 #include <pango/pangocairo.h>
 #include <png.h>
@@ -52,6 +54,9 @@ enum {
 
 enum { TEXT_READ_ONLY = 1, TEXT_PASSWORD = 2 };
 enum { WINDOW_TYPE_MASK = 0x0f, WINDOW_FULLSCREEN = 2 };
+enum { WINDOW_RAW_INPUT = 0x10, WINDOW_CLIENT_DECORATED = 0x20, WINDOW_RESIZABLE = 0x80 };
+enum { WINDOW_MAXIMIZED = 1, WINDOW_DECORATED = 2, WINDOW_RESIZING = 4,
+       WINDOW_MOVING = 8, WINDOW_MANAGED_FULLSCREEN = 16 };
 enum { CHECKPOINT_SCENE, CHECKPOINT_WALLPAPER, CHECKPOINT_COUNT };
 
 #define PAINT_TAG UINT64_C(0x7ffe000000000000)
@@ -102,6 +107,9 @@ struct window {
     cairo_surface_t *checkpoints[CHECKPOINT_COUNT], *pending_checkpoints[CHECKPOINT_COUNT];
     int width, height;
     unsigned flags;
+    unsigned interactive;
+    bool left_gesture;
+    int gesture_x, gesture_y;
     bool timed, menu_open, paint_invalidated;
     bool keyboard_focus, input_focus, ime_position;
     unsigned ime_flags;
@@ -395,6 +403,7 @@ static int connect_display(struct guest *guest)
     gui->utf8 = XInternAtom(gui->display, "UTF8_STRING", False);
     gui->wm_name = XInternAtom(gui->display, "_NET_WM_NAME", False);
     gui->remove = XInternAtom(gui->display, "WM_DELETE_WINDOW", False);
+    XkbSetDetectableAutoRepeat(gui->display, True, NULL);
     XSetLocaleModifiers("");
     gui->input = XOpenIM(gui->display, NULL, NULL, NULL);
     guest->gui = gui;
@@ -656,8 +665,11 @@ static int open_window(struct guest *guest, uint64_t out, uint64_t request)
         return -ENOMEM;
     }
 
-    XSelectInput(display, window->object, ExposureMask | StructureNotifyMask | ButtonPressMask |
-        ButtonReleaseMask | PointerMotionMask | KeyPressMask | KeyReleaseMask | FocusChangeMask);
+    long events = ExposureMask | StructureNotifyMask | ButtonPressMask | ButtonReleaseMask |
+                  PointerMotionMask | KeyPressMask | KeyReleaseMask | FocusChangeMask;
+    if (args.flags & WINDOW_RAW_INPUT)
+        events |= EnterWindowMask | LeaveWindowMask;
+    XSelectInput(display, window->object, events);
     title_window(gui, window, title);
     XSetWMProtocols(display, window->object, &gui->remove, 1);
     XClassHint class_hint = {.res_name = "xj380", .res_class = "XJ380Layer"};
@@ -672,14 +684,21 @@ static int open_window(struct guest *guest, uint64_t out, uint64_t request)
         Atom state_fullscreen = XInternAtom(display, "_NET_WM_STATE_FULLSCREEN", False);
         XChangeProperty(display, window->object, state, XA_ATOM, 32, PropModeReplace,
                         (unsigned char *)&state_fullscreen, 1);
-    } else if (!(args.flags & 0x80)) {
+    } else if (!(args.flags & WINDOW_RESIZABLE)) {
         size_hint.flags |= PMinSize;
         size_hint.min_width = size_hint.max_width = args.width;
         size_hint.min_height = size_hint.max_height = args.height;
     }
+    if ((args.flags & (WINDOW_TYPE_MASK | WINDOW_CLIENT_DECORATED)) == WINDOW_CLIENT_DECORATED) {
+        Atom hints = XInternAtom(display, "_MOTIF_WM_HINTS", False);
+        unsigned long decoration[] = {2, 0, 0, 0, 0};
+        XChangeProperty(display, window->object, hints, hints, 32, PropModeReplace,
+                        (unsigned char *)decoration, G_N_ELEMENTS(decoration));
+    }
     XSetWMNormalHints(display, window->object, &size_hint);
     window->ime_flags = 1;
-    open_input(gui, window);
+    if (!(args.flags & WINDOW_RAW_INPUT))
+        open_input(gui, window);
     cairo_t *cr = cairo_create(window->pixels);
     cairo_set_source_rgb(cr, 1, 1, 1);
     cairo_paint(cr);
@@ -1349,6 +1368,54 @@ static void on_button(struct guest *guest, struct window *window, XButtonEvent *
     }
 }
 
+static unsigned raw_modifiers(unsigned state)
+{
+    return ((state & ShiftMask) ? 1 : 0) | ((state & ControlMask) ? 2 : 0) |
+           ((state & Mod1Mask) ? 4 : 0) | ((state & Mod4Mask) ? 8 : 0) |
+           ((state & LockMask) ? 16 : 0);
+}
+
+static void raw_key(struct guest *guest, struct window *window, const XKeyEvent *event)
+{
+    if (event->keycode <= 8)
+        return;
+    // The Linux Xorg evdev keymap offsets physical key numbers by eight.
+    unsigned key = event->keycode - 8, state = event->state;
+    unsigned changed = 0;
+    switch (key) {
+    case KEY_LEFTSHIFT: case KEY_RIGHTSHIFT: changed = ShiftMask; break;
+    case KEY_LEFTCTRL: case KEY_RIGHTCTRL: changed = ControlMask; break;
+    case KEY_LEFTALT: changed = Mod1Mask; break;
+    case KEY_LEFTMETA: case KEY_RIGHTMETA: changed = Mod4Mask; break;
+    case KEY_CAPSLOCK:
+        if (event->type == KeyPress)
+            state ^= LockMask;
+        break;
+    }
+    state = event->type == KeyPress ? state | changed : state & ~changed;
+    deliver(guest, window, event->type == KeyPress ? 22 : 23, key, raw_modifiers(state));
+}
+
+static void raw_button(struct guest *guest, struct window *window, const XButtonEvent *event)
+{
+    bool down = event->type == ButtonPress;
+    switch (event->button) {
+    case Button1:
+        deliver(guest, window, 26, BTN_LEFT, down);
+        break;
+    case Button2:
+        deliver(guest, window, 26, BTN_MIDDLE, down);
+        break;
+    case Button3:
+        deliver(guest, window, 26, BTN_RIGHT, down);
+        break;
+    case Button4: case Button5:
+        if (down)
+            deliver(guest, window, 27, event->button == Button4 ? 1 : UINT64_MAX, 0);
+        break;
+    }
+}
+
 static GdkPixbuf *load_picture(struct guest *guest, uint64_t path_address);
 static cairo_surface_t *image_surface(GdkPixbuf *picture);
 
@@ -1608,8 +1675,18 @@ void gui_poll(struct guest *guest)
         switch (event.type) {
         case FocusIn:
         case FocusOut:
+            if (event.xfocus.mode == NotifyGrab || event.xfocus.mode == NotifyUngrab)
+                break;
             window->keyboard_focus = event.type == FocusIn;
             sync_input_focus(window);
+            if (window->flags & WINDOW_RAW_INPUT) {
+                XkbStateRec keys = {0};
+                if (window->keyboard_focus)
+                    XkbGetState(gui->display, XkbUseCoreKbd, &keys);
+                else
+                    window->left_gesture = false;
+                deliver(guest, window, 21, window->keyboard_focus, raw_modifiers(keys.mods));
+            }
             break;
         case Expose:
             if (!event.xexpose.count)
@@ -1627,14 +1704,36 @@ void gui_poll(struct guest *guest)
             break;
         case ButtonPress:
         case ButtonRelease:
-            on_button(guest, window, &event.xbutton);
+            if (event.xbutton.button == Button1) {
+                window->left_gesture = event.type == ButtonPress && !event.xbutton.send_event;
+                window->gesture_x = event.xbutton.x_root;
+                window->gesture_y = event.xbutton.y_root;
+            }
+            if (window->flags & WINDOW_RAW_INPUT)
+                raw_button(guest, window, &event.xbutton);
+            else
+                on_button(guest, window, &event.xbutton);
             break;
         case MotionNotify:
-            pointer_event(guest, window, 1, event.xmotion.x, event.xmotion.y);
+            if (window->flags & WINDOW_RAW_INPUT)
+                deliver(guest, window, 24, event.xmotion.x, event.xmotion.y);
+            else
+                pointer_event(guest, window, 1, event.xmotion.x, event.xmotion.y);
+            break;
+        case EnterNotify:
+            if ((window->flags & WINDOW_RAW_INPUT) && event.xcrossing.mode == NotifyNormal)
+                deliver(guest, window, 24, event.xcrossing.x, event.xcrossing.y);
+            break;
+        case LeaveNotify:
+            if ((window->flags & WINDOW_RAW_INPUT) && event.xcrossing.mode == NotifyNormal)
+                deliver(guest, window, 25, 0, 0);
             break;
         case KeyPress:
         case KeyRelease:
-            on_key(guest, window, &event.xkey);
+            if (window->flags & WINDOW_RAW_INPUT)
+                raw_key(guest, window, &event.xkey);
+            else
+                on_key(guest, window, &event.xkey);
             break;
         case ClientMessage:
             if ((Atom)event.xclient.data.l[0] == gui->remove) {
@@ -2511,6 +2610,160 @@ static int64_t clipboard_window_call(struct guest *guest, const uint64_t a[6])
     return 0;
 }
 
+static bool has_wm_atom(Display *display, Window window, const char *property, Atom atom)
+{
+    Atom type = None;
+    int format;
+    unsigned long count, remaining;
+    unsigned char *data = NULL;
+    bool found = false;
+    if (XGetWindowProperty(display, window, XInternAtom(display, property, False), 0, 256,
+                           False, XA_ATOM, &type, &format, &count, &remaining, &data) == Success &&
+        type == XA_ATOM && format == 32) {
+        const Atom *atoms = (const Atom *)data;
+        for (unsigned long i = 0; i < count && !found; i++)
+            found = atoms[i] == atom;
+    }
+    if (data)
+        XFree(data);
+    return found;
+}
+
+static bool wm_supports(Display *display, Atom atom)
+{
+    return has_wm_atom(display, DefaultRootWindow(display), "_NET_SUPPORTED", atom);
+}
+
+static bool send_wm_request(Display *display, Window window, Atom atom, long first, long second,
+                            long third, long fourth, long fifth)
+{
+    XEvent event = {.xclient = {.type = ClientMessage, .display = display, .window = window,
+                               .message_type = atom, .format = 32,
+                               .data.l = {first, second, third, fourth, fifth}}};
+    bool sent = XSendEvent(display, DefaultRootWindow(display), False,
+                           SubstructureNotifyMask | SubstructureRedirectMask, &event);
+    XFlush(display);
+    return sent;
+}
+
+static unsigned window_state(Display *display, struct window *window)
+{
+    Atom horz = XInternAtom(display, "_NET_WM_STATE_MAXIMIZED_HORZ", False);
+    Atom vert = XInternAtom(display, "_NET_WM_STATE_MAXIMIZED_VERT", False);
+    Atom full = XInternAtom(display, "_NET_WM_STATE_FULLSCREEN", False);
+    unsigned state = 0;
+    if ((window->flags & (WINDOW_TYPE_MASK | WINDOW_CLIENT_DECORATED)) == WINDOW_CLIENT_DECORATED)
+        state |= WINDOW_DECORATED;
+    if (has_wm_atom(display, window->object, "_NET_WM_STATE", horz) &&
+        has_wm_atom(display, window->object, "_NET_WM_STATE", vert))
+        state |= WINDOW_MAXIMIZED;
+    if (has_wm_atom(display, window->object, "_NET_WM_STATE", full))
+        state |= WINDOW_MANAGED_FULLSCREEN;
+    if (window->interactive) {
+        Window root, child;
+        int rx, ry, x, y;
+        unsigned buttons;
+        if (!XQueryPointer(display, window->object, &root, &child, &rx, &ry, &x, &y, &buttons) ||
+            !(buttons & Button1Mask))
+            window->interactive = 0;
+        state |= window->interactive;
+    }
+    return state;
+}
+
+static int window_move_resize(Display *display, struct window *window, bool move, uint64_t edge)
+{
+    static const int directions[] = {-1, 1, 5, -1, 7, 0, 6, -1, 3, 2, 4};
+    if ((!move && (edge >= G_N_ELEMENTS(directions) || directions[edge] < 0)) || (move && edge))
+        return -EINVAL;
+    if (!window->left_gesture)
+        return -EPERM;
+    if (!move && !(window->flags & WINDOW_RESIZABLE))
+        return -EOPNOTSUPP;
+    Atom atom = XInternAtom(display, "_NET_WM_MOVERESIZE", False);
+    if (!wm_supports(display, atom))
+        return -EOPNOTSUPP;
+    window->left_gesture = false;
+    XUngrabPointer(display, CurrentTime);
+    if (!send_wm_request(display, window->object, atom, window->gesture_x, window->gesture_y,
+                         move ? 8 : directions[edge], Button1, 1))
+        return -EIO;
+    window->interactive = move ? WINDOW_MOVING : WINDOW_RESIZING;
+    return window_state(display, window);
+}
+
+static int64_t window_control(struct guest *guest, struct window *window, const uint64_t a[6])
+{
+    enum { QUERY, MOVE, RESIZE, MINIMIZE, MAXIMIZE, RESTORE, ACTIVATE,
+           POINTER_CAPS, POINTER_LOCK, POINTER_RELEASE, POINTER_STATUS,
+           FULLSCREEN, UNFULLSCREEN, FULLSCREEN_CAPS };
+    uint64_t operation = a[1], argument = a[2];
+    if (operation > FULLSCREEN_CAPS ||
+        (argument && operation != RESIZE && operation != POINTER_LOCK && operation != POINTER_RELEASE))
+        return -EINVAL;
+    if (operation == POINTER_CAPS)
+        return 0;
+    if (operation == FULLSCREEN_CAPS) {
+        if (connect_display(guest))
+            return 0;
+        Display *display = guest->gui->display;
+        return wm_supports(display, XInternAtom(display, "_NET_WM_STATE_FULLSCREEN", False));
+    }
+    if (!window || window->handle != a[0])
+        return -EINVAL;
+    Display *display = guest->gui->display;
+    Window object = window->object;
+    switch (operation) {
+    case QUERY:
+        return window_state(display, window);
+    case POINTER_STATUS:
+        return 0;
+    case POINTER_LOCK: case POINTER_RELEASE:
+        return -EOPNOTSUPP;
+    case MOVE: case RESIZE:
+        return window_move_resize(display, window, operation == MOVE, argument);
+    case MINIMIZE:
+        if (!XIconifyWindow(display, object, DefaultScreen(display)))
+            return -EIO;
+        XFlush(display);
+        return window_state(display, window);
+    case ACTIVATE: {
+        Atom atom = XInternAtom(display, "_NET_ACTIVE_WINDOW", False);
+        XMapWindow(display, object);
+        if (wm_supports(display, atom))
+            send_wm_request(display, object, atom, 1, CurrentTime, 0, 0, 0);
+        XFlush(display);
+        return window_state(display, window);
+    }
+    default:
+        break;
+    }
+
+    bool fullscreen = operation == FULLSCREEN || operation == UNFULLSCREEN;
+    Atom state = XInternAtom(display, "_NET_WM_STATE", False);
+    Atom first = XInternAtom(display, fullscreen ? "_NET_WM_STATE_FULLSCREEN" : "_NET_WM_STATE_MAXIMIZED_HORZ", False);
+    Atom second = fullscreen ? None : XInternAtom(display, "_NET_WM_STATE_MAXIMIZED_VERT", False);
+    bool add = operation == FULLSCREEN || operation == MAXIMIZE;
+    unsigned flag = fullscreen ? WINDOW_MANAGED_FULLSCREEN : WINDOW_MAXIMIZED;
+    if (operation == RESTORE)
+        XMapWindow(display, object);
+    if ((window_state(display, window) & flag) == (add ? flag : 0))
+        return window_state(display, window);
+    if (!wm_supports(display, first) || (second && !wm_supports(display, second)))
+        return -EOPNOTSUPP;
+    if (!send_wm_request(display, object, state, add, first, second, 1, 0))
+        return -EIO;
+    uint64_t start = monotonic_ms();
+    unsigned actual;
+    do {
+        actual = window_state(display, window);
+        if ((actual & flag) == (add ? flag : 0))
+            return actual;
+        nanosleep(&(struct timespec){.tv_nsec = 1000000}, NULL);
+    } while (monotonic_ms() - start < 100);
+    return actual;
+}
+
 int64_t gui_call(struct guest *guest, uint64_t number, const uint64_t a[6])
 {
     struct gui *gui = guest->gui;
@@ -2575,6 +2828,10 @@ int64_t gui_call(struct guest *guest, uint64_t number, const uint64_t a[6])
         return paint_call(guest, a);
     case 7522: case 7523:
         return checkbox_call(gui, a[0], number == 7522);
+    case 7510:
+        return window_control(guest, window, a);
+    case 7511:
+        return a[0] == 0 && !a[1] ? 0 : -EOPNOTSUPP;
     case TEXT_LAYOUT_SYSCALL:
         return layout_text(guest, a[0]);
     case 7410: case 7411: case 7432:
@@ -2584,7 +2841,7 @@ int64_t gui_call(struct guest *guest, uint64_t number, const uint64_t a[6])
     case 7393: case 7394: case 7395: case 7396: case 7397: case 7398: case 7399: case 7400:
     case 7401: case 7402: case 7403: case 7404: case 7405: case 7406: case 7407: case 7408:
     case 7409: case 7414: case 7415: case 7417: case 7419: case 7426: case 7436: case 7437:
-    case 7438: case 7446: case 7447: case 7510:
+    case 7438: case 7446: case 7447:
         break;
     default:
         return XJ_UNHANDLED;
@@ -2625,17 +2882,6 @@ int64_t gui_call(struct guest *guest, uint64_t number, const uint64_t a[6])
         return register_menu(guest, window, a[1], a[2]);
     case 7437:
         clear_menu(window);
-        return 0;
-    case 7510:
-        if (a[1] == 0)
-            return 0;
-        if (a[1] == 3)
-            XIconifyWindow(gui->display, window->object, DefaultScreen(gui->display));
-        else if (a[1] == 5 || a[1] == 6)
-            XMapRaised(gui->display, window->object);
-        else
-            return -ENOTSUP;
-        XFlush(gui->display);
         return 0;
     default:
         return draw(guest, surface, number, a);
