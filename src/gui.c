@@ -2,6 +2,7 @@
 #include "guest.h"
 #include "gui.h"
 #include "clipboard.h"
+#include "paint_abi.h"
 #include "xapi_text.h"
 
 #include <X11/Xatom.h>
@@ -51,6 +52,7 @@ enum {
 
 enum { TEXT_READ_ONLY = 1, TEXT_PASSWORD = 2 };
 enum { WINDOW_TYPE_MASK = 0x0f, WINDOW_FULLSCREEN = 2 };
+enum { CHECKPOINT_SCENE, CHECKPOINT_WALLPAPER, CHECKPOINT_COUNT };
 
 #define PAINT_TAG UINT64_C(0x7ffe000000000000)
 
@@ -97,9 +99,10 @@ struct window {
     Window object;
     XIC input;
     cairo_surface_t *pixels, *paint, *output;
+    cairo_surface_t *checkpoints[CHECKPOINT_COUNT], *pending_checkpoints[CHECKPOINT_COUNT];
     int width, height;
     unsigned flags;
-    bool timed, menu_open;
+    bool timed, menu_open, paint_resized;
     bool keyboard_focus, input_focus, ime_position;
     unsigned ime_flags;
     int menu_x, menu_y;
@@ -291,6 +294,16 @@ static void clear_menu(struct window *window)
     window->menu_open = false;
 }
 
+static void clear_checkpoints(cairo_surface_t *checkpoints[CHECKPOINT_COUNT])
+{
+    for (size_t i = 0; i < CHECKPOINT_COUNT; i++) {
+        if (checkpoints[i]) {
+            cairo_surface_destroy(checkpoints[i]);
+            checkpoints[i] = NULL;
+        }
+    }
+}
+
 static void destroy_window(struct guest *guest, struct gui *gui, struct window *window)
 {
     clipboard_cancel_window(guest, window->handle);
@@ -314,6 +327,8 @@ static void destroy_window(struct guest *guest, struct gui *gui, struct window *
         XDestroyIC(window->input);
     if (window->paint)
         cairo_surface_destroy(window->paint);
+    clear_checkpoints(window->pending_checkpoints);
+    clear_checkpoints(window->checkpoints);
     cairo_surface_destroy(window->output);
     cairo_surface_destroy(window->pixels);
     XDestroyWindow(gui->display, window->object);
@@ -1238,6 +1253,8 @@ static void replace_backing(struct window *window, int width, int height)
     window->width = width;
     window->height = height;
     window->pixels = pixels;
+    window->paint_resized = window->paint != NULL;
+    clear_checkpoints(window->checkpoints);
     cairo_xlib_surface_set_size(window->output, width, height);
 }
 
@@ -2070,6 +2087,109 @@ static int64_t draw(struct guest *guest, cairo_surface_t *surface, uint64_t numb
     return result;
 }
 
+static cairo_surface_t *copy_backing(cairo_surface_t *source)
+{
+    int width = cairo_image_surface_get_width(source);
+    int height = cairo_image_surface_get_height(source);
+    cairo_surface_t *copy = cairo_image_surface_create(CAIRO_FORMAT_RGB24, width, height);
+    cairo_t *cr = cairo_create(copy);
+    cairo_set_source_surface(cr, source, 0, 0);
+    cairo_paint(cr);
+    cairo_status_t status = cairo_status(cr);
+    cairo_destroy(cr);
+    if (status == CAIRO_STATUS_SUCCESS)
+        return copy;
+    cairo_surface_destroy(copy);
+    return NULL;
+}
+
+static bool paint_contains(cairo_surface_t *surface, const struct paint_rect *rect)
+{
+    return rect->x >= 0 && rect->y >= 0 && rect->width && rect->height &&
+        (uint64_t)rect->x + rect->width <= (uint64_t)cairo_image_surface_get_width(surface) &&
+        (uint64_t)rect->y + rect->height <= (uint64_t)cairo_image_surface_get_height(surface);
+}
+
+static int paint_bitmap_over(struct guest *guest, cairo_surface_t *paint, uint64_t address)
+{
+    struct paint_bitmap bitmap;
+    int error = guest_read(guest, &bitmap, address, sizeof(bitmap));
+    if (error)
+        return error;
+    if (bitmap.size != sizeof(bitmap) || bitmap.reserved)
+        return -EINVAL;
+    if (!paint_contains(paint, &bitmap.rect))
+        return -ERANGE;
+    size_t count = (size_t)bitmap.rect.width * bitmap.rect.height;
+    if (count > PAINT_BITMAP_LIMIT / sizeof(uint32_t))
+        return -E2BIG;
+
+    cairo_surface_t *image = cairo_image_surface_create(CAIRO_FORMAT_ARGB32,
+                                                        bitmap.rect.width, bitmap.rect.height);
+    if (cairo_surface_status(image)) {
+        cairo_surface_destroy(image);
+        return -ENOMEM;
+    }
+    cairo_surface_flush(image);
+    uint8_t *data = cairo_image_surface_get_data(image);
+    size_t row_bytes = (size_t)bitmap.rect.width * sizeof(uint32_t);
+    size_t stride = cairo_image_surface_get_stride(image);
+    error = guest_check(guest, bitmap.pixels, count * sizeof(uint32_t), PROT_READ);
+    for (size_t y = 0; !error && y < bitmap.rect.height; y++) {
+        uint8_t *row = data + y * stride;
+        error = guest_read(guest, row, bitmap.pixels + y * row_bytes, row_bytes);
+        if (error)
+            break;
+        uint32_t *pixels = (uint32_t *)row;
+        for (size_t x = 0; x < bitmap.rect.width; x++)
+            pixels[x] = to_pixel(row + x * sizeof(uint32_t), true);
+    }
+    if (!error) {
+        cairo_surface_mark_dirty(image);
+        cairo_t *cr = cairo_create(paint);
+        cairo_set_source_surface(cr, image, bitmap.rect.x, bitmap.rect.y);
+        cairo_paint(cr);
+        error = cairo_status(cr) ? -EIO : 0;
+        cairo_destroy(cr);
+    }
+    cairo_surface_destroy(image);
+    return error;
+}
+
+static int paint_checkpoint(struct guest *guest, struct window *window, uint64_t op, uint64_t address)
+{
+    size_t layer = op < PAINT_SAVE_WALLPAPER ? CHECKPOINT_SCENE : CHECKPOINT_WALLPAPER;
+    cairo_surface_t **pending = &window->pending_checkpoints[layer];
+    if (op == PAINT_SAVE_CHECKPOINT || op == PAINT_SAVE_WALLPAPER) {
+        if (*pending)
+            return -EBUSY;
+        *pending = copy_backing(window->paint);
+        return *pending ? 0 : -ENOMEM;
+    }
+
+    struct paint_rect rect;
+    int error = guest_read(guest, &rect, address, sizeof(rect));
+    if (error)
+        return error;
+    cairo_surface_t *checkpoint = window->checkpoints[layer];
+    if (layer == CHECKPOINT_WALLPAPER && *pending)
+        checkpoint = *pending;
+    if (!checkpoint)
+        return -ENODATA;
+    if (!paint_contains(window->paint, &rect))
+        return -ERANGE;
+
+    // The RGB24 backing store makes both wallpaper restores opaque.
+    cairo_t *cr = cairo_create(window->paint);
+    cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+    cairo_set_source_surface(cr, checkpoint, 0, 0);
+    cairo_rectangle(cr, rect.x, rect.y, rect.width, rect.height);
+    cairo_fill(cr);
+    error = cairo_status(cr) ? -EIO : 0;
+    cairo_destroy(cr);
+    return error;
+}
+
 static int64_t paint_call(struct guest *guest, const uint64_t a[6])
 {
     struct window *window = by_handle(guest->gui, a[1]);
@@ -2080,24 +2200,22 @@ static int64_t paint_call(struct guest *guest, const uint64_t a[6])
             return -EAGAIN;
         if (window->paint)
             return -EBUSY;
-        cairo_surface_t *paint = cairo_image_surface_create(CAIRO_FORMAT_RGB24, window->width,
-                                                            window->height);
-        cairo_t *cr = cairo_create(paint);
-        /* Incremental painting starts with the last committed window contents. */
-        cairo_set_source_surface(cr, window->pixels, 0, 0);
-        cairo_paint(cr);
-        cairo_status_t status = cairo_status(cr);
-        cairo_destroy(cr);
-        if (status != CAIRO_STATUS_SUCCESS) {
-            cairo_surface_destroy(paint);
+        window->paint = copy_backing(window->pixels);
+        if (!window->paint)
             return -ENOMEM;
-        }
-        window->paint = paint;
+        window->paint_resized = false;
         window->paint_handle = PAINT_TAG | ++guest->gui->serial;
         return (int64_t)window->paint_handle;
     }
     if (!window->paint || window->paint_handle != a[2])
         return -EINVAL;
+    if (a[0] >= PAINT_BITMAP_OVER && a[0] <= PAINT_RESTORE_OPAQUE_WALLPAPER) {
+        if (window->paint_resized)
+            return -EAGAIN;
+        if (a[0] == PAINT_BITMAP_OVER)
+            return paint_bitmap_over(guest, window->paint, a[3]);
+        return paint_checkpoint(guest, window, a[0], a[3]);
+    }
     if (a[0] == 3) {
         struct {uint32_t size, version, count, reserved; uint64_t items;} desc;
         int error = guest_read(guest, &desc, a[3], sizeof(desc));
@@ -2146,20 +2264,28 @@ static int64_t paint_call(struct guest *guest, const uint64_t a[6])
         return -EINVAL;
     int error = 0;
     if (a[0] == 1) {
-        if (cairo_image_surface_get_width(window->paint) != window->width ||
-            cairo_image_surface_get_height(window->paint) != window->height) {
+        if (window->paint_resized) {
             error = -EAGAIN;
         } else {
             cairo_surface_destroy(window->pixels);
             window->pixels = cairo_surface_reference(window->paint);
             if (window->pending_controls)
                 memcpy(window->controls, window->pending_controls, sizeof(window->controls));
+            for (size_t i = 0; i < CHECKPOINT_COUNT; i++) {
+                if (!window->pending_checkpoints[i])
+                    continue;
+                if (window->checkpoints[i])
+                    cairo_surface_destroy(window->checkpoints[i]);
+                window->checkpoints[i] = window->pending_checkpoints[i];
+                window->pending_checkpoints[i] = NULL;
+            }
             present(guest->gui, window);
         }
     }
     cairo_surface_destroy(window->paint);
     window->paint = NULL;
     window->paint_handle = 0;
+    clear_checkpoints(window->pending_checkpoints);
     free(window->pending_controls);
     window->pending_controls = NULL;
     return error;

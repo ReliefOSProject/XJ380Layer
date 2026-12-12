@@ -24,12 +24,14 @@ src=$(dirname "$0")
 font=$(fc-match -f '%{file}' sans-serif)
 test -r "$font"
 "$xj380" --import "$font" /system/resources/font/XJ380L.ttf
-"$compiler" -nostdlib -fPIC -pie -ffreestanding -fno-stack-protector \
-    -Wl,--dynamic-linker,/system/lib/ld-xj380-x86_64.so.1,-z,now \
-    -o "$output/tests/dynamic-text.elf" "$src/dynamic-text.c" "$src/../src/native_abi.S" \
-    -L"$output/src" -l:libxapi.so.1
-"$xj380" "$output/tests/dynamic-text.elf"
-printf '%s\n' 'Dynamic XAPI font loading, metrics, drawing, UTF-8 caret positioning and unload passed'
+for test_name in dynamic-text dynamic-paint; do
+    "$compiler" -nostdlib -fPIC -pie -ffreestanding -fno-stack-protector \
+        -Wl,--dynamic-linker,/system/lib/ld-xj380-x86_64.so.1,-z,now \
+        -o "$output/tests/$test_name.elf" "$src/$test_name.c" "$src/../src/native_abi.S" \
+        -L"$output/src" -l:libxapi.so.1
+    "$xj380" "$output/tests/$test_name.elf"
+    printf '%s\n' "$test_name passed"
+done
 
 probe=$output/tests/clipboard.elf
 "$xj380" "$probe"

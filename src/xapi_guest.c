@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+#include "paint_abi.h"
+
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -95,6 +97,38 @@ int64_t xapi_PaintControls(uint64_t window, uint64_t paint, void *controls, uint
         uint64_t controls;
     } request = {sizeof(request), 1, count, 0, arg(controls)};
     return enter_syscall(7494, 3, window, paint, arg(&request), 0, 0);
+}
+
+int64_t xapi_PaintBitmapOver(uint64_t window, uint64_t paint, int32_t x, int32_t y,
+                            uint32_t width, uint32_t height, const void *pixels)
+{
+    struct paint_bitmap bitmap = {sizeof(bitmap), 0, {x, y, width, height}, arg(pixels)};
+    return enter_syscall(7494, PAINT_BITMAP_OVER, window, paint, arg(&bitmap), 0, 0);
+}
+
+int64_t xapi_SavePaintCheckpoint(uint64_t window, uint64_t paint)
+{
+    return enter_syscall(7494, PAINT_SAVE_CHECKPOINT, window, paint, 0, 0, 0);
+}
+
+int64_t xapi_RestorePaintCheckpoint(uint64_t window, uint64_t paint, int32_t x, int32_t y,
+                                    uint32_t width, uint32_t height)
+{
+    struct paint_rect rect = {x, y, width, height};
+    return enter_syscall(7494, PAINT_RESTORE_CHECKPOINT, window, paint, arg(&rect), 0, 0);
+}
+
+int64_t xapi_SavePaintWallpaper(uint64_t window, uint64_t paint)
+{
+    return enter_syscall(7494, PAINT_SAVE_WALLPAPER, window, paint, 0, 0, 0);
+}
+
+int64_t xapi_RestorePaintWallpaper(uint64_t window, uint64_t paint, int32_t x, int32_t y,
+                                   uint32_t width, uint32_t height, bool opaque)
+{
+    struct paint_rect rect = {x, y, width, height};
+    unsigned operation = opaque ? PAINT_RESTORE_OPAQUE_WALLPAPER : PAINT_RESTORE_WALLPAPER;
+    return enter_syscall(7494, operation, window, paint, arg(&rect), 0, 0);
 }
 
 int64_t xapi_ClipboardSetData(const void *offer)
