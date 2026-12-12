@@ -565,9 +565,52 @@ static int64_t fd_control(struct guest *guest, int fd, int command, int value)
     case F_SETFD:
         guest->fds[fd].flags = value & FD_CLOEXEC;
         return 0;
+    case F_ADD_SEALS: case F_GET_SEALS: {
+        if (!file->memfd)
+            return -EINVAL;
+        int result = fcntl(file->host, command, value);
+        return result < 0 ? -errno : result;
+    }
     default:
         return -EINVAL;
     }
+}
+
+static int create_memfd(struct guest *guest, uint64_t name_address, uint64_t flags)
+{
+    if (flags & ~(uint64_t)(MFD_CLOEXEC | MFD_ALLOW_SEALING))
+        return -EINVAL;
+    char name[250];
+    int error = guest_string(guest, name_address, name, sizeof(name));
+    if (error)
+        return error == -ENAMETOOLONG ? -EINVAL : error;
+    int host = memfd_create(name, (unsigned)flags | MFD_CLOEXEC);
+    if (host < 0)
+        return -errno;
+    int fd = fd_add(guest, host, 0, O_RDWR | ((flags & MFD_CLOEXEC) ? O_CLOEXEC : 0));
+    if (fd >= 0)
+        guest->fds[fd].file->memfd = true;
+    return fd;
+}
+
+static int fd_allocate(struct guest *guest, struct file *file, uint64_t mode, int64_t offset, int64_t length)
+{
+    if (!file || (file->flags & O_ACCMODE) == O_RDONLY)
+        return -EBADF;
+    if (offset < 0 || length <= 0)
+        return -EINVAL;
+    if (length > INT64_MAX - offset)
+        return -EFBIG;
+    if (file->memfd) {
+        if (mode > INT_MAX)
+            return -EOPNOTSUPP;
+        return fallocate(file->host, (int)mode, offset, length) < 0 ? -errno : 0;
+    }
+    if (!file->inode)
+        return -ENODEV;
+    if (mode)
+        return -EOPNOTSUPP;
+    return volume_allocate(&guest->volume, file->inode, offset + length);
 }
 
 static int pipe_fds(struct guest *guest, uint64_t dest, int flags)
@@ -941,6 +984,8 @@ int64_t file_call(struct guest *guest, uint64_t number, const uint64_t a[6])
     case 221:
         return file ? 0 : -EBADF;
     case 77:
+        if (file && file->memfd)
+            return ftruncate(file->host, (off_t)a[1]) < 0 ? -errno : 0;
         return file && file->inode ? volume_resize(&guest->volume, file->inode, (int64_t)a[1]) : -EBADF;
     case 78:
     case 217:
@@ -974,6 +1019,10 @@ int64_t file_call(struct guest *guest, uint64_t number, const uint64_t a[6])
         return a[1] ? file_stat(guest, fd, a[1], a[2], (int)a[3]) : -EFAULT;
     case 280:
         return file_set_times(guest, fd, a[1], a[2], a[3]);
+    case 285:
+        return fd_allocate(guest, file, a[1], (int64_t)a[2], (int64_t)a[3]);
+    case 319:
+        return create_memfd(guest, a[0], a[1]);
     case 21: case 76: case 80: case 82: case 83: case 84: case 87: case 89: case 90:
     case 258: case 263: case 264: case 267: case 268: case 269: case 316: case 439:
         return path_change(guest, number, a);

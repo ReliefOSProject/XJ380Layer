@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <stdlib.h>
 #include <sys/mman.h>
+#include <unistd.h>
 
 #include "blink/endian.h"
 #include "blink/machine.h"
@@ -53,45 +54,61 @@ static int64_t map_region(struct guest *guest, const uint64_t a[6])
     struct file *file = NULL;
     if (!(flags & MAP_ANONYMOUS)) {
         if (fd < 0 || fd >= XJ_FDS || !(file = guest->fds[fd].file) ||
-            !file->inode || (file->flags & O_ACCMODE) == O_WRONLY)
+            (!file->inode && !file->memfd) || (file->flags & O_ACCMODE) == O_WRONLY)
             return -EBADF;
-        if ((flags & MAP_TYPE) == MAP_SHARED && (prot & PROT_WRITE))
+        if (a[5] > (uint64_t)INT64_MAX - size)
+            return -EOVERFLOW;
+        if ((flags & MAP_TYPE) == MAP_SHARED && !file->memfd && (prot & PROT_WRITE))
             return -ENOTSUP;
     }
 
     struct System *sys = guest->cpu->system;
-    unsigned initial = file ? PROT_READ | PROT_WRITE : (unsigned)prot;
+    bool shared_memfd = file && file->memfd && (flags & MAP_TYPE) == MAP_SHARED;
+    unsigned initial = file && !shared_memfd ? PROT_READ | PROT_WRITE : (unsigned)prot;
+    void *validated = MAP_FAILED;
+    if (shared_memfd) {
+        // Check backing-file permissions and seals before replacing guest pages.
+        validated = mmap(NULL, size, prot & ~PROT_EXEC, MAP_SHARED, file->host, (off_t)a[5]);
+        if (validated == MAP_FAILED)
+            return -errno;
+    }
+    int error = 0;
     if (flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)) {
         if (!page_range(addr, size))
-            return -EINVAL;
-        if (!IsFullyUnmapped(sys, addr, size)) {
-            if (flags & MAP_FIXED_NOREPLACE)
-                return -EEXIST;
-            int error = guest_release(guest, addr, size);
-            if (error)
-                return error;
-        }
-        if (ReserveVirtual(sys, addr, size, SetProtection(initial), -1, 0, false, false) < 0)
-            return -errno;
+            error = -EINVAL;
+        else if ((flags & MAP_FIXED_NOREPLACE) && !IsFullyUnmapped(sys, addr, size))
+            error = -EEXIST;
     } else {
-        addr = guest_alloc(guest, size, initial);
-        if (!addr)
-            return -ENOMEM;
+        int64_t free_address = FindVirtual(sys, sys->automap, size);
+        if (free_address < 0 || !page_range(free_address, size))
+            error = -ENOMEM;
+        addr = free_address;
     }
+    if (!error && ReserveVirtual(sys, addr, size, SetProtection(initial),
+                                 shared_memfd ? file->host : -1, shared_memfd ? a[5] : 0,
+                                 shared_memfd, (flags & MAP_FIXED) != 0) < 0)
+        error = -errno;
+    if (shared_memfd)
+        munmap(validated, size);
+    if (error)
+        return error;
+    if (!(flags & (MAP_FIXED | MAP_FIXED_NOREPLACE)))
+        sys->automap = addr + size;
 
-    int error = 0;
-    if (file) {
+    if (file && !shared_memfd) {
         char buffer[8192];
         for (uint64_t offset = 0; offset < size;) {
-            ssize_t result = volume_read(&guest->volume, file->inode, buffer, sizeof(buffer),
-                                         (int64_t)(a[5] + offset));
+            size_t bytes = size - offset < sizeof(buffer) ? size - offset : sizeof(buffer);
+            int64_t position = (int64_t)(a[5] + offset);
+            ssize_t result = file->memfd ? pread(file->host, buffer, bytes, position)
+                : volume_read(&guest->volume, file->inode, buffer, bytes, position);
+            if (file->memfd && result < 0)
+                result = -errno;
             if (result <= 0) {
                 error = (int)result;
                 break;
             }
             size_t length = (size_t)result;
-            if (length > size - offset)
-                length = size - offset;
             error = guest_write(guest, addr + offset, buffer, length);
             if (error)
                 break;
@@ -139,6 +156,13 @@ int64_t memory_call(struct guest *guest, uint64_t number, const uint64_t a[6])
     case 12:
         return change_break(guest, a[0]);
     case 26:
+        if ((a[2] & ~(uint64_t)(MS_SYNC | MS_ASYNC | MS_INVALIDATE)) ||
+            ((a[2] & MS_SYNC) && (a[2] & MS_ASYNC)) ||
+            (a[0] % XJ_PAGE) || a[0] >= XJ_ADDRESS_LIMIT || a[1] > XJ_ADDRESS_LIMIT - a[0])
+            return -EINVAL;
+        if (!a[1])
+            return 0;
+        return SyncVirtual(guest->cpu->system, a[0], page_size(a[1]), (int)a[2]) < 0 ? -errno : 0;
     case 28:
         return page_range(a[0], a[1]) ? 0 : -EINVAL;
     case 158:

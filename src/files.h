@@ -17,7 +17,7 @@ struct file {
     int host;
     int flags;
     unsigned refs;
-    bool socket;
+    bool socket, memfd;
     bool resolver;
 };
 

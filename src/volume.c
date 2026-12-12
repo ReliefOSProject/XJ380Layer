@@ -746,6 +746,20 @@ int volume_resize(struct volume *volume, int64_t id, int64_t size)
     return transaction_end(volume, error);
 }
 
+int volume_allocate(struct volume *volume, int64_t id, int64_t size)
+{
+    int error = exec_sql(volume, "BEGIN IMMEDIATE");
+    if (error)
+        return error;
+    struct node node;
+    error = volume_fstat(volume, id, &node);
+    if (!error && !S_ISREG(node.mode))
+        error = -ENODEV;
+    if (!error && size > node.size)
+        error = resize_node(volume, id, size);
+    return transaction_end(volume, error);
+}
+
 ssize_t volume_read(struct volume *volume, int64_t id, void *data, size_t length, int64_t offset)
 {
     if (offset < 0)

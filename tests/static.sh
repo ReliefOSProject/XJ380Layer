@@ -50,6 +50,11 @@ printf '%s\n' 'Concurrent append and restart persistence passed'
 "$output/src/xj380" "$output/tests/file-times.elf" read
 printf '%s\n' 'File timestamps persisted across launches with nanosecond precision'
 
+"$compiler" -D_GNU_SOURCE -nostdlib -static -no-pie -fno-stack-protector -Wl,-Ttext=0x200000 \
+    -o "$output/tests/memfd.elf" "$src/memfd.c"
+"$output/src/xj380" "$output/tests/memfd.elf"
+printf '%s\n' 'Memory files, shared mappings, seals and volume allocation passed'
+
 for hash_style in both gnu; do
     fixture=$output/tests/dynamic-files-$hash_style.elf
     "$compiler" -D_GNU_SOURCE -nostdlib -fPIE -pie -ffreestanding -fno-stack-protector \
