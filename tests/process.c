@@ -1,12 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
 #include <stdint.h>
 #include <stddef.h>
+#include <sys/resource.h>
+#include <sys/wait.h>
 
 static long call(long number, long first, long second, long third, long fourth)
 {
     register long r10 __asm__("r10") = fourth;
     __asm__ volatile("syscall" : "+a"(number)
                      : "D"(first), "S"(second), "d"(third), "r"(r10)
+                     : "rcx", "r11", "memory");
+    return number;
+}
+
+static long wait_event(int selector, int id, siginfo_t *info, int flags, struct rusage *usage)
+{
+    register long fourth __asm__("r10") = flags;
+    register struct rusage *fifth __asm__("r8") = usage;
+    long number = 247;
+    __asm__ volatile("syscall" : "+a"(number)
+                     : "D"(selector), "S"(id), "d"(info), "r"(fourth), "r"(fifth)
                      : "rcx", "r11", "memory");
     return number;
 }
@@ -121,6 +134,31 @@ static int test_terminal(void)
     return 0;
 }
 
+static int test_waitid(void)
+{
+    siginfo_t info;
+    struct rusage usage;
+    if (call(98, RUSAGE_SELF, ADDRESS(&usage), 0, 0) || usage.ru_utime.tv_usec < 0 ||
+        call(98, RUSAGE_SELF, 1, 0, 0) != -14 ||
+        wait_event(P_ALL, 0, &info, WEXITED | WNOHANG, 0) != -10)
+        return 21;
+    long priority = call(140, PRIO_PROCESS, 0, 0, 0);
+    if (priority < 1 || priority > 40 || call(141, PRIO_PROCESS, 0, 20 - priority, 0) ||
+        call(140, PRIO_PROCESS, 1, 0, 0) != -3)
+        return 22;
+    int child = (int)call(57, 0, 0, 0, 0);
+    if (!child)
+        return 36;
+    if (child < 0 || wait_event(P_PID, child, (void *)1, WEXITED, 0) != -14 ||
+        wait_event(P_PID, child, &info, WEXITED | WNOWAIT, &usage) ||
+        info.si_pid != child || info.si_code != CLD_EXITED || info.si_status != 36 || info.si_uid)
+        return 23;
+    if (wait_event(P_ALL, 0, &info, WEXITED, 0) || info.si_pid != child ||
+        wait_event(P_PID, child, &info, WEXITED | WNOHANG, 0) != -10)
+        return 24;
+    return 0;
+}
+
 static int spawn_and_wait(long number, const char *mode, char *const env[])
 {
     const char *args[] = {"/user/process.elf", mode, 0};
@@ -169,6 +207,8 @@ void _start(int argc, char **argv, char **env)
         status = test_parent();
     else if (argc == 2 && equal(argv[1], "terminal"))
         status = test_terminal();
+    else if (argc == 2 && equal(argv[1], "waitid"))
+        status = test_waitid();
     else if (argc == 2 && equal(argv[1], "environment"))
         status = test_environment(env);
     else if (argc == 2 && equal(argv[1], "account-env"))

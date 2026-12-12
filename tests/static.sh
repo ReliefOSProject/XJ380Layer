@@ -74,6 +74,7 @@ printf '%s\n' 'Dynamic XAPI standard streams, formatted output, seeking and appe
     -o "$output/tests/process.elf" "$src/process.c"
 "$output/src/xj380" --import "$output/tests/process.elf" /user/process.elf
 "$output/src/xj380" --guest /user/process.elf
+"$output/src/xj380" --guest /user/process.elf waitid
 "$output/src/xj380" --guest /user/process.elf terminal
 printf '%s\n' 'Fork, exec, vfork, spawn, wait and inherited descriptor state passed'
 printf '%s\n' 'Terminal spawned a guest ELF with bidirectional PTY stdio'

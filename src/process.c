@@ -13,6 +13,7 @@
 #include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -230,6 +231,22 @@ static int64_t spawn_guest(struct guest *guest, const uint64_t args[6], bool inh
     return child_error;
 }
 
+static pid_t *child_slot(struct guest *guest, pid_t pid)
+{
+    for (size_t i = 0; i < sizeof(guest->children) / sizeof(guest->children[0]); i++) {
+        if (guest->children[i] == pid)
+            return &guest->children[i];
+    }
+    return NULL;
+}
+
+static void forget_child(struct guest *guest, pid_t pid)
+{
+    pid_t *slot = child_slot(guest, pid);
+    if (slot)
+        *slot = 0;
+}
+
 static int64_t wait_guest(struct guest *guest, const uint64_t a[6])
 {
     int options = (int)a[2];
@@ -243,17 +260,66 @@ static int64_t wait_guest(struct guest *guest, const uint64_t a[6])
     pid_t pid = wait4((pid_t)a[0], &status, options, a[3] ? &usage : NULL);
     if (pid <= 0)
         return pid < 0 ? -errno : 0;
-    if (WIFEXITED(status) || WIFSIGNALED(status)) {
-        for (size_t i = 0; i < sizeof(guest->children) / sizeof(guest->children[0]); i++) {
-            if (guest->children[i] == pid)
-                guest->children[i] = 0;
-        }
-    }
+    if (WIFEXITED(status) || WIFSIGNALED(status))
+        forget_child(guest, pid);
     if (a[1])
         guest_write(guest, a[1], &status, sizeof(status));
     if (a[3])
         guest_write(guest, a[3], &usage, sizeof(usage));
     return pid;
+}
+
+static int wait_child_event(struct guest *guest, const uint64_t a[6])
+{
+    int selector = (int)a[0], id = (int)a[1], options = (int)a[3];
+    if ((selector != P_ALL && selector != P_PID && selector != P_PGID) ||
+        (selector != P_ALL && id < 0) || (selector == P_PID && !id) ||
+        !(options & (WEXITED | WSTOPPED | WCONTINUED)) ||
+        (options & ~(WNOHANG | WEXITED | WSTOPPED | WCONTINUED | WNOWAIT)))
+        return -EINVAL;
+    if ((selector == P_PID && !child_slot(guest, id)) ||
+        (selector == P_PGID && id && id != getpgrp()))
+        return -ECHILD;
+
+    siginfo_t info = {0};
+    struct rusage usage = {0};
+    if ((a[2] && guest_check(guest, a[2], sizeof(info), PROT_WRITE)) ||
+        (a[4] && guest_check(guest, a[4], sizeof(usage), PROT_WRITE)))
+        return -EFAULT;
+
+    if (syscall(SYS_waitid, selector, id, &info, options, a[4] ? &usage : NULL) < 0)
+        return -errno;
+    if (!(options & WNOWAIT) && info.si_pid &&
+        (info.si_code == CLD_EXITED || info.si_code == CLD_KILLED || info.si_code == CLD_DUMPED))
+        forget_child(guest, info.si_pid);
+
+    info.si_uid = 0;
+    int error = a[2] ? guest_write(guest, a[2], &info, sizeof(info)) : 0;
+    if (!error && a[4] && info.si_pid)
+        error = guest_write(guest, a[4], &usage, sizeof(usage));
+    return error;
+}
+
+static int64_t priority_call(struct guest *guest, const uint64_t a[6], bool set)
+{
+    int which = (int)a[0], who = (int)a[1];
+    if (which != PRIO_PROCESS)
+        return which == PRIO_PGRP || which == PRIO_USER ? -ENOTSUP : -EINVAL;
+    if (!who)
+        who = getpid();
+    if (who != getpid() && (who <= 0 || !child_slot(guest, who)))
+        return -ESRCH;
+
+    errno = 0;
+    int nice_value = getpriority(PRIO_PROCESS, who);
+    if (errno)
+        return -errno;
+    if (!set)
+        return 20 - nice_value;
+    int requested = (int)a[2];
+    if (requested < nice_value)
+        return -EACCES;
+    return setpriority(PRIO_PROCESS, who, requested) < 0 ? -errno : 0;
 }
 
 int64_t process_call(struct guest *guest, uint64_t number, const uint64_t a[6])
@@ -271,16 +337,23 @@ int64_t process_call(struct guest *guest, uint64_t number, const uint64_t a[6])
     }
     case 61:
         return wait_guest(guest, a);
+    case 247:
+        return wait_child_event(guest, a);
+    case 98: {
+        struct rusage usage = {0};
+        if (getrusage((int)a[0], &usage) < 0)
+            return -errno;
+        return guest_write(guest, a[1], &usage, sizeof(usage));
+    }
+    case 140: case 141:
+        return priority_call(guest, a, number == 141);
     case 62: {
         if (!a[0] || a[0] > INT_MAX || a[1] >= XJ_SIGNAL_COUNT)
             return -EINVAL;
         pid_t pid = (pid_t)a[0];
         if (pid == getpid())
             return guest_signal_self(guest, a[1]);
-        bool owned = false;
-        for (size_t i = 0; !owned && i < sizeof(guest->children) / sizeof(guest->children[0]); i++)
-            owned = guest->children[i] == pid;
-        if (!owned)
+        if (!child_slot(guest, pid))
             return -ESRCH;
         return kill(pid, (int)a[1]) < 0 ? -errno : 0;
     }
