@@ -4,6 +4,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <glib.h>
 #include <pwd.h>
 #include <sqlite3.h>
 #include <stdio.h>
@@ -143,11 +144,47 @@ static int seed_bundle(struct volume *volume)
     return transaction_end(volume, error);
 }
 
+static int update_bundled_app(struct volume *volume, const char *path, int old_size, const char *old_hash,
+                              const unsigned char *image, size_t size)
+{
+    sqlite3_stmt *stmt;
+    int error = prepare(volume, &stmt,
+        "SELECT id,data FROM nodes WHERE path=? AND length(data)=? AND (mode & 61440)=32768");
+    if (error)
+        return error;
+    bind_path(stmt, 1, path);
+    sqlite3_bind_int(stmt, 2, old_size);
+    int rc = sqlite3_step(stmt);
+    int64_t id = 0;
+    if (rc == SQLITE_ROW) {
+        const void *data = sqlite3_column_blob(stmt, 1);
+        if (!data) {
+            error = -ENOMEM;
+        } else {
+            char *hash = g_compute_checksum_for_data(G_CHECKSUM_SHA256, data, old_size);
+            if (hash && !strcmp(hash, old_hash))
+                id = sqlite3_column_int64(stmt, 0);
+            g_free(hash);
+        }
+    } else {
+        error = sql_error(rc);
+    }
+    sqlite3_finalize(stmt);
+    if (error || !id)
+        return error;
+    error = prepare(volume, &stmt, "UPDATE nodes SET data=?," MODIFY_TIME " WHERE id=?");
+    if (error)
+        return error;
+    sqlite3_bind_blob(stmt, 1, image, (int)size, SQLITE_STATIC);
+    sqlite3_bind_int64(stmt, 2, id);
+    return finish(stmt);
+}
+
 static int migrate_volume(struct volume *volume)
 {
     int revision = 0;
     int error = volume_revision(volume, &revision);
-    if (error || revision >= 4)
+    if (error || revision >= 5)
         return error;
     error = exec_sql(volume, "BEGIN IMMEDIATE");
     if (error)
@@ -166,6 +203,16 @@ static int migrate_volume(struct volume *volume)
             "SELECT '/users/guest/picture',16832 FROM nodes "
             "WHERE path='/users/guest' AND (mode & 61440)=16384;"
             "PRAGMA user_version=4;");
+    if (!error && revision < 5)
+        error = update_bundled_app(volume, XJ_FILE_MANAGER, 777736,
+            "138ece8eba6202b1f4a8f720ff38edd385289872454c28645379a0f3fa44ceff",
+            bundle_files, (uintptr_t)bundle_files_end - (uintptr_t)bundle_files);
+    if (!error && revision < 5)
+        error = update_bundled_app(volume, XJ_TERMINAL, 768112,
+            "fd8d3a529a167120b386d3c36db588ad3d559a0cc6a2fa761269d65f008cda0a",
+            bundle_terminal, (uintptr_t)bundle_terminal_end - (uintptr_t)bundle_terminal);
+    if (!error && revision < 5)
+        error = exec_sql(volume, "PRAGMA user_version=5");
     return transaction_end(volume, error);
 }
 

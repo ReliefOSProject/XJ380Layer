@@ -5,11 +5,11 @@ and their accompanying images with XJ380Layer. Copyright in these applications
 and images belongs to their respective owners. Apache-2.0 covers the
 XJ380Layer compatibility implementation.
 
-The original x86-64 `fmanager.elf` and `shell.elf` were built from XJ380
-revision `76381caa8e9c639bb0dcb8f7852f3f61e276653a` using its application
-build and stripped with GNU strip. `fm_bg.png`, `folder.png` and
-`terminal.png` are from the same revision. `SHA256SUMS` records the
-distributed file hashes.
+The x86-64 `fmanager.elf` and `shell.elf` were built from XJ380 XSK2.1
+revision `05c6407475e7b87035efac4b425385a4c0de74b3` using its application
+build and stripped with GNU strip. The corresponding `fm_bg.png`,
+`folder.png` and `terminal.png` are byte-identical to the previous
+bundle. `SHA256SUMS` records the distributed file hashes.
 
 The guest applications link against a Rust runtime archive with SHA-256
 `2137fa65410bfecc22371769f3557e8f342216254afe67ad72e76117d1446d08`. It

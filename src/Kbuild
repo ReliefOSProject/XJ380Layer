@@ -32,7 +32,7 @@ quiet_cmd_xj_cxx = CXX     $@
       cmd_xj_cxx = $(CXX) $(XJ_CXXFLAGS) $(FLTK_CFLAGS) -MMD -MF $(depfile) -c -o $@ $<
 
 quiet_cmd_xj_gui = LD      $@
-      cmd_xj_gui = $(CXX) $(XJ_LDFLAGS) -o $@ $(real-prereqs) $(FLTK_LIBS) -lsqlite3
+      cmd_xj_gui = $(CXX) $(XJ_LDFLAGS) -o $@ $(real-prereqs) $(FLTK_LIBS) -lsqlite3 $(GLIB_LIBS)
 
 targets += launcher.o dialog.o
 $(obj)/%.o: $(src)/%.cpp FORCE

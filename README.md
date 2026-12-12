@@ -25,6 +25,9 @@ another job while existing jobs keep running. The launcher shows each job's
 output and exit status. The **File Manager** and **Terminal** buttons start
 the original XJ380 applications supplied in the package. See the
 [bundle notice](bundle/NOTICE.md) for their provenance and license terms.
+When opening an existing volume, the updated bundle replaces copies that
+still match the previously shipped binaries. Applications you replaced
+yourself keep their current contents.
 
 ## Persistent volume
 

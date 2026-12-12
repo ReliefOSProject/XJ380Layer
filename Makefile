@@ -35,6 +35,7 @@ all: $(blink_archive) $(output)/scripts/basic/fixdep
 	    BLINK_ARCHIVE='$(blink_archive)' XJ_LDFLAGS='$(LDFLAGS)' \
         HOST_CFLAGS="$$( $(PKG_CONFIG) --cflags $(host_packages) )" \
         HOST_LIBS="$$( $(PKG_CONFIG) --libs $(host_packages) )" \
+        GLIB_LIBS="$$( $(PKG_CONFIG) --libs glib-2.0 )" \
         XJ_CXXFLAGS='$(CFLAGS) $(CXXFLAGS) -std=c++17 -Wall -Wextra -Wformat=2' \
         FLTK_CFLAGS="$$( $(FLTK_CONFIG) --cxxflags )" FLTK_LIBS="$$( $(FLTK_CONFIG) --ldflags )"
 
