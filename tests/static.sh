@@ -103,3 +103,9 @@ printf '%s\n' 'Packed environment, reload rollback, launch overrides and inherit
 "$output/src/xj380" "$output/tests/network.elf"
 "$output/src/xj380" --offline "$output/tests/network.elf" offline
 printf '%s\n' 'TCP, UDP, socket flags, DNS, offline mode, select and ppoll passed'
+
+"$compiler" -nostdlib -static -no-pie -fno-stack-protector -Wl,-Ttext=0x200000 \
+    -o "$output/tests/xnet.elf" "$src/xnet.c"
+timeout 15 "$output/src/xj380" "$output/tests/xnet.elf"
+"$output/src/xj380" --offline "$output/tests/xnet.elf" offline
+printf '%s\n' 'Native XNet handles, TCP, IPv4/IPv6 UDP, 256 KiB transfers, readiness and cancellation passed'

@@ -18,6 +18,7 @@ struct futex_wait;
 struct tls_destructor;
 struct paste;
 struct guest_fonts;
+struct xnet_state;
 
 enum {
     XJ_PAGE = 4096,
@@ -62,6 +63,8 @@ struct guest {
     struct guest_fonts *fonts;
     struct gui *gui;
     struct audio *audio;
+    struct xnet_state *xnet;
+    uint64_t xnet_serial;
     struct rtld *rtld;
     uint64_t initializer[6];
     uint64_t env_vector;
@@ -119,6 +122,8 @@ int64_t terminal_call(struct guest *, uint64_t, const uint64_t[6]);
 int terminal_pair(struct guest *, int pair[2]);
 void terminal_reset(struct guest *);
 int64_t network_call(struct guest *, uint64_t, const uint64_t[6]);
+int64_t xnet_call(struct guest *, uint64_t address);
+void xnet_close(struct guest *);
 int64_t audio_call(struct guest *, const uint64_t[6]);
 bool audio_active(const struct guest *);
 void audio_close(struct guest *);

@@ -233,6 +233,7 @@ static int run_cpu(struct guest *guest)
             gui_close(guest, 0);
             guest_fonts_exec(guest);
             audio_close(guest);
+            xnet_close(guest);
             clipboard_close(guest, false);
             terminal_reset(guest);
             xapi_files_reset(guest);
@@ -315,6 +316,7 @@ out:
     gui_close(guest, 0);
     guest_fonts_close(guest);
     audio_close(guest);
+    xnet_close(guest);
     clipboard_close(guest, false);
     terminal_reset(guest);
     rtld_close(guest);

@@ -84,6 +84,7 @@ static int64_t fork_guest(struct guest *guest)
         gui_close(guest, 1);
         clipboard_close(guest, true);
         terminal_reset(guest);
+        xnet_close(guest);
         memset(guest->children, 0, sizeof(guest->children));
         guest->parent_pid = parent;
         guest_signals_fork(guest);
