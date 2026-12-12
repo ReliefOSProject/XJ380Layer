@@ -89,7 +89,7 @@ int guest_execute(const void *image, size_t size, char *const argv[], char *cons
                   const struct run_options *options);
 int guest_load(struct guest *guest, const void *image, size_t size,
                const char *name, char *const argv[], char *const env[]);
-int guest_stage_exec(struct guest *, const char *, char *const argv[], char *const env[]);
+int guest_stage_exec(struct guest *, const char *, char *const argv[], char *const env[], const char *cwd);
 int guest_check(struct guest *, uint64_t address, size_t size, int prot);
 int guest_read(struct guest *guest, void *out, uint64_t address, size_t size);
 int guest_write(struct guest *guest, uint64_t address, const void *data, size_t size);

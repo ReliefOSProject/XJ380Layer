@@ -33,8 +33,12 @@ static int test_child(int argc, char **argv, char **env)
         if (call(0, 3, ADDRESS(&value), 1, 0) == 1 && value == 'B')
             return 31;
     }
-    if (equal(argv[1], "spawn") && equal(env[0], "TEST=spawn"))
-        return 32;
+    if (equal(argv[1], "spawn") && equal(env[0], "TEST=spawn")) {
+        char cwd[32];
+        if (call(79, ADDRESS(cwd), sizeof(cwd), 0, 0) < 0)
+            return 19;
+        return equal(cwd, "/") ? 32 : equal(cwd, "/user") ? 35 : 20;
+    }
     if (equal(argv[1], "terminal")) {
         char input[8] = {0};
         unsigned short size[4];
@@ -77,6 +81,14 @@ static int test_parent(void)
     child = call(7520, ADDRESS(path), ADDRESS(spawn_args), ADDRESS(spawn_env), 0);
     if (child <= 0 || call(61, child, ADDRESS(&status), 0, 0) != child || status != 32 << 8)
         return 3;
+    child = call(7520, ADDRESS("user/process.elf"), ADDRESS(spawn_args), ADDRESS(spawn_env),
+                 ADDRESS("user"));
+    char cwd[32];
+    if (child <= 0 || call(61, child, ADDRESS(&status), 0, 0) != child || status != 35 << 8 ||
+        call(79, ADDRESS(cwd), sizeof(cwd), 0, 0) < 0 || !equal(cwd, "/") ||
+        call(7520, ADDRESS(path), 0, 0, ADDRESS(path)) != -20 ||
+        call(7520, ADDRESS(path), 0, 0, ADDRESS("/absent")) != -2)
+        return 8;
 
     child = call(58, 0, 0, 0, 0);
     if (!child) {

@@ -173,7 +173,7 @@ static struct Machine *new_cpu(void)
     return cpu;
 }
 
-int guest_stage_exec(struct guest *guest, const char *path, char *const argv[], char *const env[])
+int guest_stage_exec(struct guest *guest, const char *path, char *const argv[], char *const env[], const char *cwd)
 {
     void *image = NULL;
     size_t size = 0;
@@ -186,7 +186,7 @@ int guest_stage_exec(struct guest *guest, const char *path, char *const argv[], 
         return -ENOMEM;
     }
     struct guest next = {.cpu = cpu, .volume = guest->volume};
-    strcpy(next.cwd, guest->cwd);
+    strcpy(next.cwd, cwd ? cwd : guest->cwd);
     struct Machine *previous = guest->cpu;
     g_machine = cpu;
     error = guest_load(&next, image, size, path, argv, env);
@@ -205,6 +205,8 @@ int guest_stage_exec(struct guest *guest, const char *path, char *const argv[], 
     guest->env_vector = next.env_vector;
     guest->brk_base = next.brk_base;
     guest->program_break = next.program_break;
+    if (cwd)
+        strcpy(guest->cwd, next.cwd);
     task_register(guest, path);
     return 0;
 }

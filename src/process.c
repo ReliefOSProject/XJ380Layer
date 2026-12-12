@@ -12,6 +12,7 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -118,13 +119,22 @@ static int64_t vfork_guest(struct guest *guest)
     return child;
 }
 
-static int64_t exec_guest(struct guest *guest, const uint64_t args[6], bool inherit_env, bool native)
+static int64_t exec_guest(struct guest *guest, const uint64_t args[6], bool inherit_env, bool native,
+                          uint64_t cwd_address)
 {
     if (guest->active_thread)
         return -ENOTSUP;
-    char path[XJ_PATH];
+    char path[XJ_PATH], cwd[XJ_PATH];
     char **argv = NULL, **env = NULL;
     int error = guest_path(guest, AT_FDCWD, args[0], path);
+    if (!error && cwd_address) {
+        struct node node;
+        error = guest_path(guest, AT_FDCWD, cwd_address, cwd);
+        if (!error)
+            error = volume_stat(&guest->volume, cwd, &node);
+        if (!error && !S_ISDIR(node.mode))
+            error = -ENOTDIR;
+    }
     if (!error)
         error = copy_vector(guest, args[1], &argv);
     uint64_t env_address = inherit_env ? guest->env_vector : args[2];
@@ -137,7 +147,8 @@ static int64_t exec_guest(struct guest *guest, const uint64_t args[6], bool inhe
     }
 
     if (!error)
-        error = guest_stage_exec(guest, path, argv, env ? env : environment_values(guest));
+        error = guest_stage_exec(guest, path, argv, env ? env : environment_values(guest),
+                                 cwd_address ? cwd : NULL);
     free_vector(argv);
     free_vector(env);
     if (error)
@@ -180,7 +191,7 @@ static int64_t spawn_guest(struct guest *guest, const uint64_t args[6], bool inh
             guest->terminal_child = !result;
         }
         if (!result)
-            result = exec_guest(guest, args, inherit_env, true);
+            result = exec_guest(guest, args, inherit_env, true, inherit_env ? 0 : args[3]);
         if (!result) {
             close(handshake[1]);
             siglongjmp(guest->cpu->onhalt, 2);
@@ -253,7 +264,7 @@ int64_t process_call(struct guest *guest, uint64_t number, const uint64_t a[6])
     case 58:
         return vfork_guest(guest);
     case 59: case 7390: {
-        int64_t error = exec_guest(guest, a, false, number == 7390);
+        int64_t error = exec_guest(guest, a, false, number == 7390, 0);
         if (error)
             return error;
         siglongjmp(guest->cpu->onhalt, 2);
